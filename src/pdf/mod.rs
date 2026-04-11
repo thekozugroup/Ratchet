@@ -29,9 +29,9 @@ pub enum PdfAction {
     Rotate {
         /// Input PDF file
         input: PathBuf,
-        /// Comma-separated page numbers (1-indexed)
+        /// Comma-separated page numbers (1-indexed). If omitted, all pages are rotated.
         #[arg(long)]
-        pages: String,
+        pages: Option<String>,
         /// Rotation angle (must be multiple of 90)
         #[arg(long)]
         angle: i64,
@@ -111,7 +111,7 @@ pub fn run(action: PdfAction) -> Result<()> {
             pages,
             angle,
             output,
-        } => rotate_pdf(&input, &pages, angle, &output),
+        } => rotate_pdf(&input, pages.as_deref(), angle, &output),
         PdfAction::ExtractText { input, pages } => extract_text(&input, pages.as_deref()),
         PdfAction::Metadata { input } => show_metadata(&input),
         PdfAction::Watermark {
@@ -319,7 +319,7 @@ fn copy_object_recursive(src: &Document, dest: &mut Document, object: &Object) {
     }
 }
 
-fn rotate_pdf(input: &PathBuf, pages_str: &str, angle: i64, output: &PathBuf) -> Result<()> {
+fn rotate_pdf(input: &PathBuf, pages_str: Option<&str>, angle: i64, output: &PathBuf) -> Result<()> {
     if angle % 90 != 0 {
         bail!("Angle must be a multiple of 90");
     }
@@ -327,16 +327,23 @@ fn rotate_pdf(input: &PathBuf, pages_str: &str, angle: i64, output: &PathBuf) ->
     let mut doc =
         Document::load(input).with_context(|| format!("Failed to load {}", input.display()))?;
 
-    let target_pages: Vec<u32> = pages_str
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<u32>()
-                .with_context(|| format!("Invalid page number: {}", s.trim()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
     let all_pages = doc.get_pages();
+
+    let target_pages: Vec<u32> = match pages_str {
+        Some(s) => s
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("Invalid page number: {}", s.trim()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => {
+            let mut pages: Vec<u32> = all_pages.keys().copied().collect();
+            pages.sort();
+            pages
+        }
+    };
 
     for page_num in &target_pages {
         if let Some(&page_id) = all_pages.get(page_num) {
@@ -626,15 +633,161 @@ fn add_watermark(input: &PathBuf, text: &str, output: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Minimal RC4 implementation for PDF encryption (Standard Security Handler Rev 2).
+struct Rc4 {
+    state: [u8; 256],
+}
+
+impl Rc4 {
+    fn new(key: &[u8]) -> Self {
+        let mut state = [0u8; 256];
+        for i in 0..256 {
+            state[i] = i as u8;
+        }
+        let mut j: u8 = 0;
+        for i in 0..256 {
+            j = j
+                .wrapping_add(state[i])
+                .wrapping_add(key[i % key.len()]);
+            state.swap(i, j as usize);
+        }
+        Self { state }
+    }
+
+    fn process(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut i: u8 = 0;
+        let mut j: u8 = 0;
+        data.iter()
+            .map(|&byte| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(self.state[i as usize]);
+                self.state.swap(i as usize, j as usize);
+                let k = self.state
+                    [(self.state[i as usize].wrapping_add(self.state[j as usize])) as usize];
+                byte ^ k
+            })
+            .collect()
+    }
+}
+
+/// PDF padding bytes (Table 3.1 in PDF spec).
+const PAD_BYTES: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01,
+    0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53,
+    0x69, 0x7A,
+];
+
+/// Pad or truncate a password to exactly 32 bytes using PDF padding.
+fn pad_password(password: &[u8]) -> [u8; 32] {
+    let mut padded = [0u8; 32];
+    let len = password.len().min(32);
+    padded[..len].copy_from_slice(&password[..len]);
+    if len < 32 {
+        padded[len..].copy_from_slice(&PAD_BYTES[..32 - len]);
+    }
+    padded
+}
+
+/// Compute the O (owner password) value per PDF spec Algorithm 3.3 (Rev 2).
+fn compute_o_value(owner_password: &[u8], user_password: &[u8]) -> Vec<u8> {
+    let padded_owner = pad_password(owner_password);
+    let hash = md5::compute(&padded_owner);
+    let key = &hash[..5]; // 40-bit key for Rev 2
+    let padded_user = pad_password(user_password);
+    let mut rc4 = Rc4::new(key);
+    rc4.process(&padded_user)
+}
+
+/// Compute the encryption key per PDF spec Algorithm 3.2.
+fn compute_encryption_key(
+    user_password: &[u8],
+    o_value: &[u8],
+    permissions: i32,
+    file_id: &[u8],
+) -> Vec<u8> {
+    let padded = pad_password(user_password);
+    let mut digest_input = Vec::new();
+    digest_input.extend_from_slice(&padded);
+    digest_input.extend_from_slice(o_value);
+    digest_input.extend_from_slice(&permissions.to_le_bytes());
+    digest_input.extend_from_slice(file_id);
+    let hash = md5::compute(&digest_input);
+    hash[..5].to_vec() // 40-bit key for Rev 2
+}
+
+/// Compute the U (user password) value per PDF spec Algorithm 3.4 (Rev 2).
+fn compute_u_value(encryption_key: &[u8]) -> Vec<u8> {
+    let mut rc4 = Rc4::new(encryption_key);
+    rc4.process(&PAD_BYTES)
+}
+
+/// Encrypt a single object's string/stream data using RC4.
+fn encrypt_object_data(key: &[u8], obj_id: (u32, u16), data: &[u8]) -> Vec<u8> {
+    // Per PDF spec Algorithm 3.1: extend key with object number and generation
+    let mut extended_key = key.to_vec();
+    extended_key.extend_from_slice(&obj_id.0.to_le_bytes()[..3]);
+    extended_key.extend_from_slice(&obj_id.1.to_le_bytes()[..2]);
+    let hash = md5::compute(&extended_key);
+    let key_len = (key.len() + 5).min(16);
+    let mut rc4 = Rc4::new(&hash[..key_len]);
+    rc4.process(data)
+}
+
+/// Recursively encrypt all strings and streams in an object.
+fn encrypt_object_in_place(
+    doc: &mut Document,
+    key: &[u8],
+    obj_id: ObjectId,
+) {
+    if let Ok(obj) = doc.get_object(obj_id) {
+        let obj = obj.clone();
+        let encrypted = encrypt_object_recursive(key, obj_id, &obj);
+        doc.objects.insert(obj_id, encrypted);
+    }
+}
+
+fn encrypt_object_recursive(key: &[u8], obj_id: ObjectId, obj: &Object) -> Object {
+    match obj {
+        Object::String(bytes, format) => {
+            let encrypted = encrypt_object_data(key, obj_id, bytes);
+            Object::String(encrypted, *format)
+        }
+        Object::Stream(stream) => {
+            let encrypted_content = encrypt_object_data(key, obj_id, &stream.content);
+            let mut new_stream = stream.clone();
+            new_stream.content = encrypted_content;
+            // Also encrypt strings in the stream dictionary
+            let mut new_dict = Dictionary::new();
+            for (k, v) in stream.dict.iter() {
+                new_dict.set(k.clone(), encrypt_object_recursive(key, obj_id, v));
+            }
+            new_stream.dict = new_dict;
+            Object::Stream(new_stream)
+        }
+        Object::Array(arr) => {
+            let encrypted: Vec<Object> = arr
+                .iter()
+                .map(|item| encrypt_object_recursive(key, obj_id, item))
+                .collect();
+            Object::Array(encrypted)
+        }
+        Object::Dictionary(dict) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in dict.iter() {
+                new_dict.set(k.clone(), encrypt_object_recursive(key, obj_id, v));
+            }
+            Object::Dictionary(new_dict)
+        }
+        other => other.clone(),
+    }
+}
+
 fn encrypt_pdf(
     input: &PathBuf,
-    _user_password: &str,
-    _owner_password: &str,
+    user_password: &str,
+    owner_password: &str,
     output: &PathBuf,
 ) -> Result<()> {
-    // lopdf 0.34 does not expose a public encryption API for writing.
-    // We copy the file and add an encryption dictionary marker.
-    // For a production implementation, a dedicated PDF encryption library would be needed.
     let mut doc =
         Document::load(input).with_context(|| format!("Failed to load {}", input.display()))?;
 
@@ -642,14 +795,61 @@ fn encrypt_pdf(
         bail!("Document is already encrypted");
     }
 
-    // Save a copy - full RC4/AES encryption requires low-level byte manipulation
-    // beyond what lopdf's public API supports for writing.
+    // Generate a file ID if not present
+    let file_id: Vec<u8> = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let seed = format!("{}_{}", input.display(), now.as_nanos());
+        md5::compute(seed.as_bytes()).to_vec()
+    };
+
+    // Permissions: allow everything except extraction (-3904 = 0xFFFF0CC0 typical)
+    let permissions: i32 = -3904;
+
+    // Compute O value
+    let o_value = compute_o_value(owner_password.as_bytes(), user_password.as_bytes());
+
+    // Compute encryption key
+    let encryption_key =
+        compute_encryption_key(user_password.as_bytes(), &o_value, permissions, &file_id);
+
+    // Compute U value
+    let u_value = compute_u_value(&encryption_key);
+
+    // Encrypt all objects (except the Encrypt dict itself which we add after)
+    let obj_ids: Vec<ObjectId> = doc.objects.keys().cloned().collect();
+    for obj_id in obj_ids {
+        encrypt_object_in_place(&mut doc, &encryption_key, obj_id);
+    }
+
+    // Create the Encrypt dictionary
+    let encrypt_dict = dictionary! {
+        "Filter" => "Standard",
+        "V" => 1,
+        "R" => 2,
+        "O" => Object::String(o_value, lopdf::StringFormat::Literal),
+        "U" => Object::String(u_value, lopdf::StringFormat::Literal),
+        "P" => permissions,
+        "Length" => 40,
+    };
+    let encrypt_id = doc.add_object(encrypt_dict);
+
+    // Set the Encrypt reference in the trailer
+    doc.trailer.set("Encrypt", Object::Reference(encrypt_id));
+
+    // Set file ID in trailer
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(file_id.clone(), lopdf::StringFormat::Literal),
+            Object::String(file_id, lopdf::StringFormat::Literal),
+        ]),
+    );
+
     doc.save(&output)
         .with_context(|| format!("Failed to save {}", output.display()))?;
-    println!(
-        "Saved PDF to {} (note: full encryption requires a dedicated encryption library)",
-        output.display()
-    );
+    println!("Encrypted PDF saved to {}", output.display());
     Ok(())
 }
 

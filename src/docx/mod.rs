@@ -105,7 +105,7 @@ fn xml_to_markdown(xml: &str) -> Result<String> {
                     b"t" if in_run => {
                         in_text = true;
                     }
-                    b"pStyle" if in_paragraph && depth == 0 => {
+                    b"pStyle" if in_paragraph && depth <= 1 => {
                         if let Some(val) = get_attr(e, b"w:val") {
                             heading_level = parse_heading_level(&val);
                         }
@@ -160,6 +160,21 @@ fn xml_to_markdown(xml: &str) -> Result<String> {
                     }
                     b"pPr" => {
                         depth = depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let name_bytes = e.name().as_ref().to_vec();
+                let local = local_name(&name_bytes);
+                match local {
+                    b"pStyle" if in_paragraph => {
+                        if let Some(val) = get_attr(e, b"w:val") {
+                            heading_level = parse_heading_level(&val);
+                        }
+                    }
+                    b"numPr" if in_paragraph => {
+                        is_list_item = true;
                     }
                     _ => {}
                 }
@@ -364,6 +379,76 @@ fn pretty_print_xml(xml: &str) -> Result<String> {
             Ok(Event::Eof) => break,
             Ok(event) => writer.write_event(event)?,
             Err(e) => bail!("XML parse error during pretty-print: {e}"),
+        }
+    }
+
+    let result = writer.into_inner().into_inner();
+    Ok(String::from_utf8(result)?)
+}
+
+fn compact_xml(xml: &str) -> Result<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut in_text_element = false; // true when inside <w:t>
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) => {
+                let name_bytes = e.name().as_ref().to_vec();
+                let local = local_name(&name_bytes);
+                if local == b"t" {
+                    in_text_element = true;
+                }
+                writer.write_event(Event::Start(e.clone()))?;
+            }
+            Ok(Event::End(ref e)) => {
+                let name_bytes = e.name().as_ref().to_vec();
+                let local = local_name(&name_bytes);
+                if local == b"t" {
+                    in_text_element = false;
+                }
+                writer.write_event(Event::End(e.clone()))?;
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_text_element {
+                    // Inside <w:t>: the pretty-printer may have added newlines and
+                    // indentation around the actual text content. Collapse all
+                    // whitespace sequences that contain a newline into nothing,
+                    // but preserve original spaces within the text.
+                    let raw = e.unescape().unwrap_or_default();
+                    // Split by newline-containing whitespace runs, trim each segment,
+                    // then rejoin. This removes pretty-print indentation while
+                    // preserving intentional spaces.
+                    let mut result = String::new();
+                    let mut chars = raw.chars().peekable();
+                    let mut in_indent_ws = false;
+                    let mut ws_buf = String::new();
+                    while let Some(c) = chars.next() {
+                        if c == '\n' || c == '\r' {
+                            in_indent_ws = true;
+                            ws_buf.clear();
+                        } else if in_indent_ws && (c == ' ' || c == '\t') {
+                            // Skip indentation after newline
+                        } else {
+                            if in_indent_ws {
+                                in_indent_ws = false;
+                            }
+                            result.push(c);
+                        }
+                    }
+                    writer.write_event(Event::Text(BytesText::new(&result)))?;
+                } else {
+                    // Outside text elements: skip pure whitespace (indentation)
+                    let raw = e.unescape().unwrap_or_default();
+                    if raw.trim().is_empty() {
+                        continue;
+                    }
+                    writer.write_event(Event::Text(e.clone()))?;
+                }
+            }
+            Ok(event) => writer.write_event(event)?,
+            Err(e) => bail!("XML parse error during compact: {e}"),
         }
     }
 
@@ -597,7 +682,14 @@ fn pack_directory(
         } else {
             zip.start_file(&rel, options)?;
             let data = fs::read(&path)?;
-            zip.write_all(&data)?;
+            // Compact XML files to remove pretty-print whitespace
+            if rel.ends_with(".xml") || rel.ends_with(".rels") {
+                let xml_str = String::from_utf8_lossy(&data);
+                let compacted = compact_xml(&xml_str)?;
+                zip.write_all(compacted.as_bytes())?;
+            } else {
+                zip.write_all(&data)?;
+            }
             packed.insert(rel);
         }
     }

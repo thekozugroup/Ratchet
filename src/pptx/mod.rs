@@ -134,7 +134,10 @@ fn extract_slide_text(xml_bytes: &[u8]) -> Result<Vec<String>> {
             Ok(Event::Text(ref e)) => {
                 if in_text_run {
                     let text = e.unescape().unwrap_or_default();
-                    current_paragraph.push_str(&text);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        current_paragraph.push_str(trimmed);
+                    }
                 }
             }
             Ok(Event::Eof) => break,
