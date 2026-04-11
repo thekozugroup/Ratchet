@@ -1,55 +1,28 @@
-# Ratchet
+A single 2.7 MB Rust binary that handles PDF, XLSX, PPTX, and DOCX operations — replacing a sprawl of Python and Node.js dependencies (pypdf, openpyxl, reportlab, docx-js, pptxgenjs, pandas, pandoc) with one fast, portable tool. Built as a set of drop-in Claude Code skills for AI-assisted document processing.
 
-Lightweight Rust CLI for document processing. Drop-in replacement for Python/JS-based PDF, XLSX, PPTX, and DOCX tooling.
+## Screenshots
 
-## Install
+![Ratchet CLI showing PDF, XLSX, PPTX, and DOCX subcommands in a terminal](./docs/screenshot.png)
 
-```bash
-cargo install --git https://github.com/michaelwong753/ratchet
-```
+## How it works
 
-## Usage
+Ratchet compiles to a single static binary with four top-level subcommands: `pdf`, `xlsx`, `pptx`, and `docx`. Each subcommand exposes the operations an AI coding assistant typically needs — merging, splitting, extracting text, reading metadata, converting formats, and unpacking Office XML archives for direct editing.
 
-```bash
-# PDF
-ratchet pdf merge --inputs a.pdf b.pdf -o merged.pdf
-ratchet pdf split input.pdf -o pages/
-ratchet pdf extract-text input.pdf
-ratchet pdf rotate input.pdf --angle 90 -o rotated.pdf
-ratchet pdf watermark input.pdf --text "DRAFT" -o out.pdf
-ratchet pdf encrypt input.pdf --user-password pw -o encrypted.pdf
-ratchet pdf metadata input.pdf
+The PDF module uses `lopdf` for structural manipulation (merge, split, rotate, watermark, encrypt) and `printpdf` for creating new documents. XLSX reading is handled by `calamine` with `rust_xlsxwriter` for creation. PPTX and DOCX files are ZIP archives containing XML, so those modules use `zip` and `quick-xml` to unpack, pretty-print, repack, and validate the underlying XML directly.
 
-# XLSX
-ratchet xlsx read input.xlsx --format table
-ratchet xlsx info input.xlsx
-ratchet xlsx create -o out.xlsx --data '{"sheets":[...]}'
-ratchet xlsx to-csv input.xlsx -o out.csv
-ratchet xlsx from-csv input.csv -o out.xlsx
+Each document type ships with a `SKILL.md` file that serves as a drop-in replacement for the corresponding Anthropic skill. These skill files teach Claude Code how to use `ratchet` instead of Python/JS tooling, with identical trigger conditions and capability coverage.
 
-# PPTX
-ratchet pptx read presentation.pptx
-ratchet pptx info presentation.pptx
-ratchet pptx unpack presentation.pptx -o unpacked/
-ratchet pptx pack unpacked/ -o output.pptx
+All ZIP extraction operations include zip-slip path traversal protection. The codebase contains zero `unsafe` blocks.
 
-# DOCX
-ratchet docx read document.docx
-ratchet docx info document.docx
-ratchet docx unpack document.docx -o unpacked/
-ratchet docx pack unpacked/ -o output.docx
-ratchet docx validate document.docx
-```
+## Stack
 
-## Skills
+- Rust (2021 edition)
+- lopdf + printpdf (PDF)
+- calamine + rust_xlsxwriter (XLSX)
+- zip + quick-xml (PPTX/DOCX)
+- clap (CLI framework)
+- serde + serde_json (data serialization)
 
-Each document type includes a `SKILL.md` file in `skills/` for use as a Claude Code skill:
+## Status
 
-- `skills/pdf/SKILL.md` - PDF processing
-- `skills/xlsx/SKILL.md` - Spreadsheet processing
-- `skills/pptx/SKILL.md` - PowerPoint processing
-- `skills/docx/SKILL.md` - Word document processing
-
-## License
-
-MIT
+Active
