@@ -13,11 +13,47 @@ A .docx file is a ZIP archive containing XML files. All operations use the `ratc
 
 | Task | Command |
 |------|---------|
+| Create document | `ratchet docx create -o out.docx --data '{...}'` |
 | Read/extract text | `ratchet docx read document.docx` |
 | File info | `ratchet docx info document.docx` |
+| Add table | `ratchet docx add-table input.docx --data '{...}' -o out.docx` |
+| Insert image | `ratchet docx insert-image input.docx --image photo.png -o out.docx` |
+| Add header | `ratchet docx add-header input.docx --text "Header" -o out.docx` |
 | Unpack for editing | `ratchet docx unpack document.docx -o unpacked/` |
 | Repack after editing | `ratchet docx pack unpacked/ -o output.docx` |
 | Validate XML | `ratchet docx validate document.docx` |
+| To PDF | `ratchet docx to-pdf input.docx -o out.pdf` |
+
+## Creating New Documents
+
+```bash
+ratchet docx create -o report.docx --data '{
+  "paragraphs": [
+    {"type": "heading", "level": 1, "text": "Report Title"},
+    {"type": "paragraph", "text": "Introduction paragraph."},
+    {"type": "heading", "level": 2, "text": "Data Section"},
+    {"type": "table", "headers": ["Name", "Value"], "rows": [["Alpha", "100"], ["Beta", "200"]]},
+    {"type": "paragraph", "text": "Conclusion."}
+  ]
+}'
+```
+Supports headings (H1-H6), paragraphs, and tables with bold headers. Uses `docx-rs` internally.
+
+## Modifying Documents
+
+```bash
+# Add a table
+ratchet docx add-table input.docx --data '{"headers":["A","B"],"rows":[["1","2"]]}' -o output.docx
+
+# Insert an image
+ratchet docx insert-image input.docx --image photo.png --width 400 -o output.docx
+
+# Add a header to all pages
+ratchet docx add-header input.docx --text "CONFIDENTIAL" -o output.docx
+
+# Convert to PDF (requires LibreOffice)
+ratchet docx to-pdf input.docx -o output.pdf
+```
 
 ## Reading Content
 

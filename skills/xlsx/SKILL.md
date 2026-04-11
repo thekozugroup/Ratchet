@@ -81,6 +81,42 @@ ratchet xlsx from-csv input.csv -o output.xlsx
 ratchet xlsx from-csv input.csv -o output.xlsx --sheet "Data"
 ```
 
+### Edit Cells
+```bash
+# Set a value
+ratchet xlsx edit input.xlsx --cell A1 --value "New Value" -o output.xlsx
+
+# Set a formula
+ratchet xlsx edit input.xlsx --cell B2 --formula "=SUM(A1:A10)" -o output.xlsx
+```
+
+### Format Cells
+```bash
+ratchet xlsx format input.xlsx --cell A1 --bold --font-color "0000FF" --bg-color "FFFF00" --font-size 14 -o output.xlsx
+```
+All formatting flags are optional. Supports bold, font color, background color, font size.
+
+### Add Sheet
+```bash
+ratchet xlsx add-sheet input.xlsx --name "NewSheet" -o output.xlsx
+```
+
+### Recalculate Formulas
+```bash
+ratchet xlsx recalc input.xlsx -o output.xlsx
+```
+Requires LibreOffice (`brew install --cask libreoffice`).
+
+### Freeze Panes
+```bash
+ratchet xlsx freeze-panes input.xlsx --row 1 --col 0 -o output.xlsx
+```
+
+### Conditional Formatting
+```bash
+ratchet xlsx conditional-format input.xlsx --range B2:B100 --rule '{"type":"cell","operator":"greaterThan","value":"1000","bg_color":"00FF00"}' -o output.xlsx
+```
+
 ## Quick Reference
 
 | Task | Command |
@@ -88,6 +124,12 @@ ratchet xlsx from-csv input.csv -o output.xlsx --sheet "Data"
 | Read Excel | `ratchet xlsx read input.xlsx` |
 | File info | `ratchet xlsx info input.xlsx` |
 | Create workbook | `ratchet xlsx create -o out.xlsx --data '{...}'` |
+| Edit cell | `ratchet xlsx edit input.xlsx --cell A1 --value "X" -o out.xlsx` |
+| Format cell | `ratchet xlsx format input.xlsx --cell A1 --bold -o out.xlsx` |
+| Add sheet | `ratchet xlsx add-sheet input.xlsx --name "New" -o out.xlsx` |
+| Freeze panes | `ratchet xlsx freeze-panes input.xlsx --row 1 -o out.xlsx` |
+| Conditional fmt | `ratchet xlsx conditional-format input.xlsx --range A1:A100 --rule '{...}' -o out.xlsx` |
+| Recalculate | `ratchet xlsx recalc input.xlsx -o out.xlsx` |
 | Excel to CSV | `ratchet xlsx to-csv input.xlsx -o out.csv` |
 | CSV to Excel | `ratchet xlsx from-csv input.csv -o out.xlsx` |
 

@@ -4,6 +4,7 @@ use clap::Subcommand;
 use rust_xlsxwriter::Workbook;
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Subcommand)]
 pub enum XlsxAction {
@@ -57,6 +58,108 @@ pub enum XlsxAction {
         #[arg(long, default_value = "Sheet1")]
         sheet: Option<String>,
     },
+    /// Modify a cell value or formula in an existing XLSX
+    Edit {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Cell reference (e.g., A1, B2)
+        #[arg(long)]
+        cell: String,
+        /// Value to set
+        #[arg(long, conflicts_with = "formula")]
+        value: Option<String>,
+        /// Formula to set (e.g., =SUM(A1:A10))
+        #[arg(long, conflicts_with = "value")]
+        formula: Option<String>,
+        /// Sheet name (edits first sheet if not specified)
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Apply formatting to a cell
+    Format {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Cell reference (e.g., A1)
+        #[arg(long)]
+        cell: String,
+        /// Make text bold
+        #[arg(long)]
+        bold: bool,
+        /// Make text italic
+        #[arg(long)]
+        italic: bool,
+        /// Font color as hex (e.g., 0000FF for blue)
+        #[arg(long)]
+        font_color: Option<String>,
+        /// Background color as hex (e.g., FFFF00 for yellow)
+        #[arg(long)]
+        bg_color: Option<String>,
+        /// Font size in points
+        #[arg(long)]
+        font_size: Option<f64>,
+        /// Sheet name (formats first sheet if not specified)
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Add a new sheet to an existing workbook
+    AddSheet {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Name for the new sheet
+        #[arg(long)]
+        name: String,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Recalculate formulas via LibreOffice
+    Recalc {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Freeze rows and/or columns
+    FreezePanes {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Number of rows to freeze from the top
+        #[arg(long, default_value = "0")]
+        row: u32,
+        /// Number of columns to freeze from the left
+        #[arg(long, default_value = "0")]
+        col: u32,
+        /// Sheet name (freezes first sheet if not specified)
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Apply conditional formatting rule to a range
+    ConditionalFormat {
+        /// Input XLSX file
+        input: PathBuf,
+        /// Cell range (e.g., A1:A100)
+        #[arg(long)]
+        range: String,
+        /// JSON rule: {"type":"cell","operator":"greaterThan","value":"100","bg_color":"00FF00"}
+        #[arg(long)]
+        rule: String,
+        /// Sheet name (formats first sheet if not specified)
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -91,6 +194,55 @@ pub fn run(action: XlsxAction) -> Result<()> {
             output,
             sheet,
         } => from_csv(&input, &output, sheet.as_deref()),
+        XlsxAction::Edit {
+            input,
+            cell,
+            value,
+            formula,
+            sheet,
+            output,
+        } => edit_cell(&input, &cell, value.as_deref(), formula.as_deref(), sheet.as_deref(), &output),
+        XlsxAction::Format {
+            input,
+            cell,
+            bold,
+            italic,
+            font_color,
+            bg_color,
+            font_size,
+            sheet,
+            output,
+        } => format_cell(
+            &input,
+            &cell,
+            bold,
+            italic,
+            font_color.as_deref(),
+            bg_color.as_deref(),
+            font_size,
+            sheet.as_deref(),
+            &output,
+        ),
+        XlsxAction::AddSheet {
+            input,
+            name,
+            output,
+        } => add_sheet(&input, &name, &output),
+        XlsxAction::Recalc { input, output } => recalc(&input, &output),
+        XlsxAction::FreezePanes {
+            input,
+            row,
+            col,
+            sheet,
+            output,
+        } => freeze_panes(&input, row, col, sheet.as_deref(), &output),
+        XlsxAction::ConditionalFormat {
+            input,
+            range,
+            rule,
+            sheet,
+            output,
+        } => conditional_format(&input, &range, &rule, sheet.as_deref(), &output),
     }
 }
 
@@ -397,6 +549,348 @@ fn to_csv(input: &PathBuf, output: &PathBuf, sheet: Option<&str>) -> Result<()> 
     writer.flush().context("Failed to flush CSV writer")?;
 
     println!("Converted to {}", output.display());
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ConditionalRule {
+    #[serde(rename = "type")]
+    rule_type: String,
+    operator: Option<String>,
+    value: Option<String>,
+    bg_color: Option<String>,
+    font_color: Option<String>,
+}
+
+fn get_umya_sheet_index(
+    book: &umya_spreadsheet::Spreadsheet,
+    sheet: Option<&str>,
+) -> Result<usize> {
+    match sheet {
+        Some(name) => {
+            for i in 0..book.get_sheet_count() {
+                if book.get_sheet(&i).map(|s| s.get_name() == name).unwrap_or(false) {
+                    return Ok(i);
+                }
+            }
+            bail!("Sheet '{}' not found", name);
+        }
+        None => Ok(0),
+    }
+}
+
+fn edit_cell(
+    input: &PathBuf,
+    cell: &str,
+    value: Option<&str>,
+    formula: Option<&str>,
+    sheet: Option<&str>,
+    output: &PathBuf,
+) -> Result<()> {
+    if value.is_none() && formula.is_none() {
+        bail!("Either --value or --formula must be specified");
+    }
+
+    let mut book = umya_spreadsheet::reader::xlsx::read(input)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input.display(), e))?;
+
+    let sheet_idx = get_umya_sheet_index(&book, sheet)?;
+    let ws = book
+        .get_sheet_mut(&sheet_idx)
+        .context("Failed to get sheet")?;
+
+    if let Some(val) = value {
+        ws.get_cell_mut(cell).set_value(val);
+    } else if let Some(f) = formula {
+        let formula_str = if f.starts_with('=') { &f[1..] } else { f };
+        ws.get_cell_mut(cell).set_formula(formula_str);
+    }
+
+    umya_spreadsheet::writer::xlsx::write(&book, output)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
+
+    println!("Edited cell {} in {}", cell, output.display());
+    Ok(())
+}
+
+fn format_cell(
+    input: &PathBuf,
+    cell: &str,
+    bold: bool,
+    italic: bool,
+    font_color: Option<&str>,
+    bg_color: Option<&str>,
+    font_size: Option<f64>,
+    sheet: Option<&str>,
+    output: &PathBuf,
+) -> Result<()> {
+    let mut book = umya_spreadsheet::reader::xlsx::read(input)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input.display(), e))?;
+
+    let sheet_idx = get_umya_sheet_index(&book, sheet)?;
+    let ws = book
+        .get_sheet_mut(&sheet_idx)
+        .context("Failed to get sheet")?;
+
+    let style = ws.get_style_mut(cell);
+
+    if bold {
+        style.get_font_mut().set_bold(true);
+    }
+    if italic {
+        style.get_font_mut().set_italic(true);
+    }
+    if let Some(fc) = font_color {
+        style
+            .get_font_mut()
+            .get_color_mut()
+            .set_argb(format!("FF{}", fc));
+    }
+    if let Some(bg) = bg_color {
+        style.set_background_color(format!("FF{}", bg));
+    }
+    if let Some(size) = font_size {
+        style.get_font_mut().set_size(size);
+    }
+
+    umya_spreadsheet::writer::xlsx::write(&book, output)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
+
+    println!("Formatted cell {} in {}", cell, output.display());
+    Ok(())
+}
+
+fn add_sheet(input: &PathBuf, name: &str, output: &PathBuf) -> Result<()> {
+    let mut book = umya_spreadsheet::reader::xlsx::read(input)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input.display(), e))?;
+
+    book.new_sheet(name)
+        .map_err(|e| anyhow::anyhow!("Failed to add sheet '{}': {}", name, e))?;
+
+    umya_spreadsheet::writer::xlsx::write(&book, output)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
+
+    println!("Added sheet '{}' to {}", name, output.display());
+    Ok(())
+}
+
+fn recalc(input: &PathBuf, output: &PathBuf) -> Result<()> {
+    // Check if soffice is available
+    if which::which("soffice").is_err() {
+        bail!("LibreOffice not found. Install: brew install --cask libreoffice");
+    }
+
+    let tmp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
+    let outdir = tmp_dir.path().to_str().unwrap();
+
+    // Copy input to temp dir so we don't modify the original
+    let tmp_input = tmp_dir.path().join(
+        input
+            .file_name()
+            .context("Input file has no filename")?,
+    );
+    std::fs::copy(input, &tmp_input)
+        .context(format!("Failed to copy {} to temp dir", input.display()))?;
+
+    let tmp_input_str = tmp_input
+        .to_str()
+        .context("Temp input path is not valid UTF-8")?;
+
+    let status = Command::new("soffice")
+        .args([
+            "--headless",
+            "--calc",
+            "--convert-to",
+            "xlsx",
+            "--outdir",
+            outdir,
+            tmp_input_str,
+        ])
+        .status()
+        .context("Failed to run LibreOffice")?;
+
+    if !status.success() {
+        bail!("LibreOffice exited with status: {}", status);
+    }
+
+    // Find the output file in temp dir
+    let recalced = tmp_dir.path().join(
+        input
+            .file_stem()
+            .context("Input file has no stem")?
+            .to_str()
+            .unwrap()
+            .to_string()
+            + ".xlsx",
+    );
+
+    if !recalced.exists() {
+        bail!(
+            "LibreOffice did not produce output file at {}",
+            recalced.display()
+        );
+    }
+
+    std::fs::copy(&recalced, output).context(format!(
+        "Failed to copy recalculated file to {}",
+        output.display()
+    ))?;
+
+    println!("Recalculated formulas: {}", output.display());
+    Ok(())
+}
+
+fn freeze_panes(
+    input: &PathBuf,
+    row: u32,
+    col: u32,
+    sheet: Option<&str>,
+    output: &PathBuf,
+) -> Result<()> {
+    if row == 0 && col == 0 {
+        bail!("At least one of --row or --col must be greater than 0");
+    }
+
+    let mut book = umya_spreadsheet::reader::xlsx::read(input)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input.display(), e))?;
+
+    let sheet_idx = get_umya_sheet_index(&book, sheet)?;
+    let ws = book
+        .get_sheet_mut(&sheet_idx)
+        .context("Failed to get sheet")?;
+
+    use umya_spreadsheet::structs::{Coordinate, Pane, PaneStateValues, PaneValues};
+
+    let mut pane = Pane::default();
+
+    // Set the top-left cell (the cell just below/right of the frozen area)
+    let mut top_left = Coordinate::default();
+    top_left.set_col_num(col + 1);
+    top_left.set_row_num(row + 1);
+    pane.set_top_left_cell(top_left);
+    pane.set_state(PaneStateValues::Frozen);
+
+    if row > 0 && col > 0 {
+        pane.set_horizontal_split(row as f64);
+        pane.set_vertical_split(col as f64);
+        pane.set_active_pane(PaneValues::BottomRight);
+    } else if row > 0 {
+        pane.set_horizontal_split(row as f64);
+        pane.set_active_pane(PaneValues::BottomLeft);
+    } else {
+        pane.set_vertical_split(col as f64);
+        pane.set_active_pane(PaneValues::TopRight);
+    }
+
+    // Get or create a SheetView and set the pane on it
+    let sheet_views = ws.get_sheet_views_mut();
+    let view_list = sheet_views.get_sheet_view_list_mut();
+    if view_list.is_empty() {
+        let mut sv = umya_spreadsheet::structs::SheetView::default();
+        sv.set_pane(pane);
+        sheet_views.add_sheet_view_list_mut(sv);
+    } else {
+        view_list[0].set_pane(pane);
+    }
+
+    umya_spreadsheet::writer::xlsx::write(&book, output)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
+
+    println!("Froze {} row(s) and {} col(s) in {}", row, col, output.display());
+    Ok(())
+}
+
+fn conditional_format(
+    input: &PathBuf,
+    range: &str,
+    rule_json: &str,
+    sheet: Option<&str>,
+    output: &PathBuf,
+) -> Result<()> {
+    let rule: ConditionalRule =
+        serde_json::from_str(rule_json).context("Failed to parse conditional format rule JSON")?;
+
+    let mut book = umya_spreadsheet::reader::xlsx::read(input)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input.display(), e))?;
+
+    let sheet_idx = get_umya_sheet_index(&book, sheet)?;
+    let ws = book
+        .get_sheet_mut(&sheet_idx)
+        .context("Failed to get sheet")?;
+
+    use umya_spreadsheet::structs::{
+        ConditionalFormatValues, ConditionalFormatting, ConditionalFormattingOperatorValues,
+        ConditionalFormattingRule, Formula, Style,
+    };
+
+    match rule.rule_type.as_str() {
+        "cell" => {
+            let operator_str = rule.operator.as_deref().unwrap_or("greaterThan");
+            let value = rule.value.as_deref().unwrap_or("0");
+
+            let operator_val = match operator_str {
+                "greaterThan" => ConditionalFormattingOperatorValues::GreaterThan,
+                "greaterThanOrEqual" => ConditionalFormattingOperatorValues::GreaterThanOrEqual,
+                "lessThan" => ConditionalFormattingOperatorValues::LessThan,
+                "lessThanOrEqual" => ConditionalFormattingOperatorValues::LessThanOrEqual,
+                "equal" => ConditionalFormattingOperatorValues::Equal,
+                "notEqual" => ConditionalFormattingOperatorValues::NotEqual,
+                "between" => ConditionalFormattingOperatorValues::Between,
+                "notBetween" => ConditionalFormattingOperatorValues::NotBetween,
+                "containsText" => ConditionalFormattingOperatorValues::ContainsText,
+                "notContains" => ConditionalFormattingOperatorValues::NotContains,
+                "beginsWith" => ConditionalFormattingOperatorValues::BeginsWith,
+                "endsWith" => ConditionalFormattingOperatorValues::EndsWith,
+                other => bail!("Unsupported operator: '{}'. Supported: greaterThan, lessThan, equal, notEqual, greaterThanOrEqual, lessThanOrEqual, between, notBetween, containsText, notContains, beginsWith, endsWith", other),
+            };
+
+            let mut cf = ConditionalFormatting::default();
+            cf.get_sequence_of_references_mut().set_sqref(range);
+
+            let mut cf_rule = ConditionalFormattingRule::default();
+            cf_rule.set_type(ConditionalFormatValues::CellIs);
+            cf_rule.set_operator(operator_val);
+            cf_rule.set_priority(1);
+
+            // Set the formula/value for comparison
+            let mut formula_obj = Formula::default();
+            formula_obj.set_string_value(value);
+            cf_rule.set_formula(formula_obj);
+
+            // Build style for the conditional format
+            let mut style = Style::default();
+
+            if let Some(bg) = &rule.bg_color {
+                style.set_background_color(format!("FF{}", bg));
+            }
+
+            if let Some(fc) = &rule.font_color {
+                style
+                    .get_font_mut()
+                    .get_color_mut()
+                    .set_argb(format!("FF{}", fc));
+            }
+
+            cf_rule.set_style(style);
+            cf.add_conditional_collection(cf_rule);
+            ws.add_conditional_formatting_collection(cf);
+        }
+        other => {
+            bail!(
+                "Unsupported conditional format type: '{}'. Supported: cell",
+                other
+            );
+        }
+    }
+
+    umya_spreadsheet::writer::xlsx::write(&book, output)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
+
+    println!(
+        "Applied conditional formatting to {} in {}",
+        range,
+        output.display()
+    );
     Ok(())
 }
 

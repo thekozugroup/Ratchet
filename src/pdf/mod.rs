@@ -5,6 +5,7 @@ use lopdf::dictionary;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Subcommand)]
 pub enum PdfAction {
@@ -100,6 +101,58 @@ pub enum PdfAction {
         #[arg(long)]
         content: String,
     },
+    /// Extract embedded images from a PDF (pure Rust)
+    ExtractImages {
+        /// Input PDF file
+        input: PathBuf,
+        /// Output directory for extracted images
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Extract tables from PDF using text position heuristics (pure Rust)
+    ExtractTables {
+        /// Input PDF file
+        input: PathBuf,
+        /// Output format: csv or json
+        #[arg(long, default_value = "csv")]
+        format: String,
+        /// Optional page range (e.g., "1-3")
+        #[arg(long)]
+        pages: Option<String>,
+    },
+    /// Convert PDF pages to images (requires pdftoppm from poppler)
+    ToImages {
+        /// Input PDF file
+        input: PathBuf,
+        /// Output directory
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Image format: png or jpg
+        #[arg(long, default_value = "png")]
+        format: String,
+        /// DPI resolution
+        #[arg(long, default_value = "150")]
+        dpi: u32,
+    },
+    /// Fill PDF form fields from JSON data (pure Rust)
+    FillForm {
+        /// Input PDF file
+        input: PathBuf,
+        /// JSON data as string, e.g. '{"name":"John"}'
+        #[arg(long)]
+        data: String,
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// OCR a scanned PDF to produce a searchable PDF (requires tesseract + pdftoppm)
+    Ocr {
+        /// Input PDF file
+        input: PathBuf,
+        /// Output searchable PDF
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 pub fn run(action: PdfAction) -> Result<()> {
@@ -135,6 +188,24 @@ pub fn run(action: PdfAction) -> Result<()> {
             title,
             content,
         } => create_pdf(&output, &title, &content),
+        PdfAction::ExtractImages { input, output } => extract_images(&input, &output),
+        PdfAction::ExtractTables {
+            input,
+            format,
+            pages,
+        } => extract_tables(&input, &format, pages.as_deref()),
+        PdfAction::ToImages {
+            input,
+            output,
+            format,
+            dpi,
+        } => to_images(&input, &output, &format, dpi),
+        PdfAction::FillForm {
+            input,
+            data,
+            output,
+        } => fill_form(&input, &data, &output),
+        PdfAction::Ocr { input, output } => ocr_pdf(&input, &output),
     }
 }
 
@@ -903,5 +974,684 @@ fn create_pdf(output: &PathBuf, title: &str, content: &str) -> Result<()> {
     doc.save(&mut BufWriter::new(file))
         .map_err(|e| anyhow::anyhow!("Failed to save PDF: {:?}", e))?;
     println!("Created PDF: {}", output.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ExtractImages — pure Rust via lopdf
+// ---------------------------------------------------------------------------
+
+fn extract_images(input: &PathBuf, output_dir: &PathBuf) -> Result<()> {
+    let doc =
+        Document::load(input).with_context(|| format!("Failed to load {}", input.display()))?;
+
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("Failed to create directory {}", output_dir.display()))?;
+
+    let mut count = 0u32;
+
+    for (id, object) in &doc.objects {
+        if let Object::Stream(ref stream) = *object {
+            let dict = &stream.dict;
+            // Check if this stream is an image XObject
+            let is_image = dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|v| v.as_name().ok())
+                .map(|n| n == b"Image")
+                .unwrap_or(false);
+
+            if !is_image {
+                continue;
+            }
+
+            // Get the filter to determine image format
+            let filter = dict
+                .get(b"Filter")
+                .ok()
+                .and_then(|v| match v {
+                    Object::Name(n) => Some(n.clone()),
+                    Object::Array(arr) => {
+                        arr.last().and_then(|o| {
+                            if let Object::Name(n) = o {
+                                Some(n.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            let filter_name = String::from_utf8_lossy(&filter).to_string();
+
+            // Try to get decompressed content
+            let mut data = stream.content.clone();
+            // lopdf streams may need decompression; try decompress via the document
+            if let Ok(decompressed) = stream.decompressed_content() {
+                data = decompressed;
+            }
+
+            count += 1;
+
+            match filter_name.as_str() {
+                "DCTDecode" => {
+                    // Raw JPEG data — save directly
+                    let path = output_dir.join(format!("image_{}_{}.jpg", id.0, count));
+                    std::fs::write(&path, &data)
+                        .with_context(|| format!("Failed to write {}", path.display()))?;
+                }
+                "FlateDecode" | "" => {
+                    // Attempt to reconstruct a PNG from raw pixel data
+                    let width = dict
+                        .get(b"Width")
+                        .ok()
+                        .and_then(|v| v.as_i64().ok())
+                        .unwrap_or(0) as u32;
+                    let height = dict
+                        .get(b"Height")
+                        .ok()
+                        .and_then(|v| v.as_i64().ok())
+                        .unwrap_or(0) as u32;
+                    let bpc = dict
+                        .get(b"BitsPerComponent")
+                        .ok()
+                        .and_then(|v| v.as_i64().ok())
+                        .unwrap_or(8) as u32;
+
+                    let color_space = dict
+                        .get(b"ColorSpace")
+                        .ok()
+                        .and_then(|v| v.as_name().ok())
+                        .map(|n| String::from_utf8_lossy(n).to_string())
+                        .unwrap_or_default();
+
+                    let channels: u32 = if color_space.contains("RGB") {
+                        3
+                    } else if color_space.contains("CMYK") {
+                        4
+                    } else {
+                        // DeviceGray or unknown — try to infer
+                        1
+                    };
+
+                    if width > 0 && height > 0 && bpc == 8 {
+                        let path = output_dir.join(format!("image_{}_{}.png", id.0, count));
+                        let expected_len = (width * height * channels) as usize;
+
+                        if data.len() >= expected_len {
+                            let color_type = match channels {
+                                3 => image::ColorType::Rgb8,
+                                4 => image::ColorType::Rgba8,
+                                _ => image::ColorType::L8,
+                            };
+                            if let Err(e) =
+                                image::save_buffer(&path, &data[..expected_len], width, height, color_type)
+                            {
+                                eprintln!(
+                                    "Warning: could not save image {}_{} as PNG: {}",
+                                    id.0, count, e
+                                );
+                                // Fallback: save raw bytes
+                                let raw_path =
+                                    output_dir.join(format!("image_{}_{}.raw", id.0, count));
+                                std::fs::write(&raw_path, &data)?;
+                            }
+                        } else {
+                            // Size mismatch — save raw
+                            let raw_path =
+                                output_dir.join(format!("image_{}_{}.raw", id.0, count));
+                            std::fs::write(&raw_path, &data)?;
+                        }
+                    } else {
+                        // Cannot interpret pixel data — save raw
+                        let raw_path = output_dir.join(format!("image_{}_{}.raw", id.0, count));
+                        std::fs::write(&raw_path, &data)?;
+                    }
+                }
+                "JPXDecode" => {
+                    let path = output_dir.join(format!("image_{}_{}.jp2", id.0, count));
+                    std::fs::write(&path, &data)?;
+                }
+                "CCITTFaxDecode" => {
+                    let path = output_dir.join(format!("image_{}_{}.tiff", id.0, count));
+                    std::fs::write(&path, &data)?;
+                }
+                _ => {
+                    let path = output_dir.join(format!("image_{}_{}.raw", id.0, count));
+                    std::fs::write(&path, &data)?;
+                }
+            }
+        }
+    }
+
+    println!(
+        "Extracted {} images from {} -> {}",
+        count,
+        input.display(),
+        output_dir.display()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ExtractTables — pure Rust heuristic table extraction
+// ---------------------------------------------------------------------------
+
+/// A text fragment with its (x, y) position on the page.
+#[derive(Debug, Clone)]
+struct TextFragment {
+    x: f64,
+    y: f64,
+    text: String,
+}
+
+fn extract_tables(input: &PathBuf, format: &str, pages: Option<&str>) -> Result<()> {
+    if format != "csv" && format != "json" {
+        bail!("Format must be 'csv' or 'json'");
+    }
+
+    let doc =
+        Document::load(input).with_context(|| format!("Failed to load {}", input.display()))?;
+
+    let all_pages = doc.get_pages();
+    let max_page = all_pages.keys().max().copied().unwrap_or(0);
+
+    let page_numbers: Vec<u32> = match pages {
+        Some(range) => parse_page_range(range, max_page)?,
+        None => (1..=max_page).collect(),
+    };
+
+    for page_num in &page_numbers {
+        let page_id = match all_pages.get(page_num) {
+            Some(id) => *id,
+            None => continue,
+        };
+
+        let fragments = extract_text_fragments(&doc, page_id)?;
+        if fragments.is_empty() {
+            continue;
+        }
+
+        let rows = group_into_rows(&fragments, 3.0);
+        let columns = detect_column_boundaries(&rows);
+        let table = build_table(&rows, &columns);
+
+        if table.is_empty() {
+            continue;
+        }
+
+        println!("--- Page {} ---", page_num);
+        match format {
+            "csv" => {
+                for row in &table {
+                    let escaped: Vec<String> = row
+                        .iter()
+                        .map(|cell| {
+                            if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
+                                format!("\"{}\"", cell.replace('"', "\"\""))
+                            } else {
+                                cell.clone()
+                            }
+                        })
+                        .collect();
+                    println!("{}", escaped.join(","));
+                }
+            }
+            "json" => {
+                let json = serde_json::to_string_pretty(&table)
+                    .with_context(|| "Failed to serialize table to JSON")?;
+                println!("{}", json);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    eprintln!(
+        "Note: Table extraction is heuristic and works best on simple grid-based tables."
+    );
+    Ok(())
+}
+
+/// Parse content stream operators to extract positioned text fragments.
+fn extract_text_fragments(doc: &Document, page_id: ObjectId) -> Result<Vec<TextFragment>> {
+    let content_ids = doc.get_page_contents(page_id);
+    let mut fragments: Vec<TextFragment> = Vec::new();
+
+    let mut cur_x: f64 = 0.0;
+    let mut cur_y: f64 = 0.0;
+
+    for content_id in &content_ids {
+        let data = match doc.get_object(*content_id) {
+            Ok(Object::Stream(ref stream)) => {
+                stream.decompressed_content().unwrap_or_else(|_| stream.content.clone())
+            }
+            _ => continue,
+        };
+
+        let content = Content::decode(&data);
+        let operations = match content {
+            Ok(c) => c.operations,
+            Err(_) => continue,
+        };
+
+        for op in &operations {
+            match op.operator.as_str() {
+                "Td" | "TD" => {
+                    // Translate text position
+                    if op.operands.len() >= 2 {
+                        if let (Some(tx), Some(ty)) = (
+                            operand_as_f64(&op.operands[0]),
+                            operand_as_f64(&op.operands[1]),
+                        ) {
+                            cur_x += tx;
+                            cur_y += ty;
+                        }
+                    }
+                }
+                "Tm" => {
+                    // Set text matrix — positions are in operands [4] and [5]
+                    if op.operands.len() >= 6 {
+                        if let (Some(tx), Some(ty)) = (
+                            operand_as_f64(&op.operands[4]),
+                            operand_as_f64(&op.operands[5]),
+                        ) {
+                            cur_x = tx;
+                            cur_y = ty;
+                        }
+                    }
+                }
+                "BT" => {
+                    cur_x = 0.0;
+                    cur_y = 0.0;
+                }
+                "Tj" => {
+                    if let Some(text) = extract_string_operand(&op.operands) {
+                        if !text.trim().is_empty() {
+                            fragments.push(TextFragment {
+                                x: cur_x,
+                                y: cur_y,
+                                text,
+                            });
+                        }
+                    }
+                }
+                "TJ" => {
+                    // Array of strings and numbers
+                    if let Some(Object::Array(arr)) = op.operands.first() {
+                        let mut combined = String::new();
+                        for item in arr {
+                            match item {
+                                Object::String(bytes, _) => {
+                                    combined.push_str(&String::from_utf8_lossy(bytes));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !combined.trim().is_empty() {
+                            fragments.push(TextFragment {
+                                x: cur_x,
+                                y: cur_y,
+                                text: combined,
+                            });
+                        }
+                    }
+                }
+                "T*" => {
+                    // Move to start of next line (use default leading)
+                    cur_y -= 12.0; // approximate
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(fragments)
+}
+
+fn operand_as_f64(obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) => Some(*r as f64),
+        _ => None,
+    }
+}
+
+fn extract_string_operand(operands: &[Object]) -> Option<String> {
+    operands.first().and_then(|obj| match obj {
+        Object::String(bytes, _) => Some(String::from_utf8_lossy(bytes).to_string()),
+        _ => None,
+    })
+}
+
+/// Group text fragments into rows by y-coordinate proximity.
+fn group_into_rows(fragments: &[TextFragment], tolerance: f64) -> Vec<Vec<&TextFragment>> {
+    if fragments.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted: Vec<&TextFragment> = fragments.iter().collect();
+    sorted.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut rows: Vec<Vec<&TextFragment>> = Vec::new();
+    let mut current_row: Vec<&TextFragment> = vec![sorted[0]];
+    let mut current_y = sorted[0].y;
+
+    for frag in sorted.iter().skip(1) {
+        if (current_y - frag.y).abs() <= tolerance {
+            current_row.push(frag);
+        } else {
+            current_row.sort_by(|a, b| {
+                a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rows.push(current_row);
+            current_row = vec![frag];
+            current_y = frag.y;
+        }
+    }
+    if !current_row.is_empty() {
+        current_row
+            .sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        rows.push(current_row);
+    }
+
+    rows
+}
+
+/// Detect column boundaries from x-position clusters across all rows.
+fn detect_column_boundaries(rows: &[Vec<&TextFragment>]) -> Vec<f64> {
+    let mut all_x: Vec<f64> = Vec::new();
+    for row in rows {
+        for frag in row {
+            all_x.push(frag.x);
+        }
+    }
+    all_x.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    all_x.dedup_by(|a, b| (*a - *b).abs() < 5.0);
+    all_x
+}
+
+/// Assign each fragment to the nearest column and build a 2D table.
+fn build_table(rows: &[Vec<&TextFragment>], columns: &[f64]) -> Vec<Vec<String>> {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+
+    rows.iter()
+        .map(|row| {
+            let mut cells = vec![String::new(); columns.len()];
+            for frag in row {
+                // Find nearest column
+                let col_idx = columns
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        (frag.x - *a)
+                            .abs()
+                            .partial_cmp(&(frag.x - *b).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if !cells[col_idx].is_empty() {
+                    cells[col_idx].push(' ');
+                }
+                cells[col_idx].push_str(frag.text.trim());
+            }
+            cells
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// ToImages — shells out to pdftoppm
+// ---------------------------------------------------------------------------
+
+fn to_images(input: &PathBuf, output_dir: &PathBuf, format: &str, dpi: u32) -> Result<()> {
+    if which::which("pdftoppm").is_err() {
+        bail!("pdftoppm not found. Install poppler: brew install poppler");
+    }
+
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("Failed to create directory {}", output_dir.display()))?;
+
+    let format_flag = match format {
+        "jpg" | "jpeg" => "-jpeg",
+        _ => "-png",
+    };
+
+    let output_prefix = output_dir.join("page");
+
+    let status = Command::new("pdftoppm")
+        .arg(format_flag)
+        .arg("-r")
+        .arg(dpi.to_string())
+        .arg(input.as_os_str())
+        .arg(output_prefix.as_os_str())
+        .status()
+        .with_context(|| "Failed to execute pdftoppm")?;
+
+    if !status.success() {
+        bail!("pdftoppm exited with status {}", status);
+    }
+
+    println!(
+        "Converted {} to images ({}dpi, {}) -> {}",
+        input.display(),
+        dpi,
+        format,
+        output_dir.display()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FillForm — pure Rust via lopdf
+// ---------------------------------------------------------------------------
+
+fn fill_form(input: &PathBuf, data: &str, output: &PathBuf) -> Result<()> {
+    let values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(data)
+        .with_context(|| "Invalid JSON data. Expected object like {\"field\":\"value\"}")?;
+
+    let mut doc =
+        Document::load(input).with_context(|| format!("Failed to load {}", input.display()))?;
+
+    // Find the AcroForm in the document catalog
+    let catalog_id = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|r| r.as_reference().ok())
+        .ok_or_else(|| anyhow::anyhow!("No document catalog found"))?;
+
+    // Get AcroForm field references
+    let field_ids: Vec<ObjectId> = {
+        let catalog = doc
+            .get_object(catalog_id)?
+            .as_dict()
+            .map_err(|e| anyhow::anyhow!("Catalog is not a dictionary: {:?}", e))?
+            .clone();
+
+        let acroform = catalog
+            .get(b"AcroForm")
+            .map_err(|_| anyhow::anyhow!("No AcroForm found in document — PDF has no form fields"))?;
+
+        let acroform_dict = match acroform {
+            Object::Reference(r) => doc
+                .get_object(*r)?
+                .as_dict()
+                .map_err(|e| anyhow::anyhow!("AcroForm is not a dictionary: {:?}", e))?
+                .clone(),
+            Object::Dictionary(d) => d.clone(),
+            _ => bail!("Unexpected AcroForm type"),
+        };
+
+        let fields = acroform_dict
+            .get(b"Fields")
+            .map_err(|_| anyhow::anyhow!("AcroForm has no Fields array"))?;
+
+        match fields {
+            Object::Array(arr) => arr
+                .iter()
+                .filter_map(|o| o.as_reference().ok())
+                .collect(),
+            _ => bail!("Fields is not an array"),
+        }
+    };
+
+    let mut filled_count = 0u32;
+
+    for field_id in &field_ids {
+        let field_name = {
+            let obj = doc.get_object(*field_id)?;
+            let dict = obj
+                .as_dict()
+                .map_err(|e| anyhow::anyhow!("Field is not a dict: {:?}", e))?;
+            dict.get(b"T")
+                .ok()
+                .and_then(|v| match v {
+                    Object::String(bytes, _) => {
+                        Some(String::from_utf8_lossy(bytes).to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+
+        if let Some(json_val) = values.get(&field_name) {
+            let value_str = match json_val {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+
+            if let Ok(obj) = doc.get_object_mut(*field_id) {
+                if let Ok(dict) = obj.as_dict_mut() {
+                    dict.set(
+                        "V",
+                        Object::String(
+                            value_str.as_bytes().to_vec(),
+                            lopdf::StringFormat::Literal,
+                        ),
+                    );
+                    filled_count += 1;
+                }
+            }
+        }
+    }
+
+    // Set NeedAppearances on the AcroForm so readers regenerate visual appearances
+    {
+        let catalog = doc
+            .get_object(catalog_id)?
+            .as_dict()
+            .map_err(|e| anyhow::anyhow!("Catalog error: {:?}", e))?
+            .clone();
+
+        let acroform_ref = catalog.get(b"AcroForm").ok().and_then(|v| v.as_reference().ok());
+
+        if let Some(af_id) = acroform_ref {
+            if let Ok(obj) = doc.get_object_mut(af_id) {
+                if let Ok(dict) = obj.as_dict_mut() {
+                    dict.set("NeedAppearances", Object::Boolean(true));
+                }
+            }
+        } else {
+            // AcroForm is inline in catalog — update catalog directly
+            if let Ok(obj) = doc.get_object_mut(catalog_id) {
+                if let Ok(cat_dict) = obj.as_dict_mut() {
+                    if let Ok(Object::Dictionary(ref mut af_dict)) = cat_dict.get_mut(b"AcroForm") {
+                        af_dict.set("NeedAppearances", Object::Boolean(true));
+                    }
+                }
+            }
+        }
+    }
+
+    doc.save(&output)
+        .with_context(|| format!("Failed to save {}", output.display()))?;
+    println!(
+        "Filled {} form field(s) -> {}",
+        filled_count,
+        output.display()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// OCR — chains pdftoppm + tesseract + merge
+// ---------------------------------------------------------------------------
+
+fn ocr_pdf(input: &PathBuf, output: &PathBuf) -> Result<()> {
+    if which::which("pdftoppm").is_err() {
+        bail!("pdftoppm not found. Install poppler: brew install poppler");
+    }
+    if which::which("tesseract").is_err() {
+        bail!("tesseract not found. Install: brew install tesseract");
+    }
+
+    let tmp_dir = tempfile::tempdir().with_context(|| "Failed to create temp directory")?;
+    let tmp_path = tmp_dir.path();
+
+    // Step 1: Convert PDF pages to PNG images via pdftoppm
+    let img_prefix = tmp_path.join("page");
+    let status = Command::new("pdftoppm")
+        .arg("-png")
+        .arg("-r")
+        .arg("300")
+        .arg(input.as_os_str())
+        .arg(img_prefix.as_os_str())
+        .status()
+        .with_context(|| "Failed to execute pdftoppm")?;
+
+    if !status.success() {
+        bail!("pdftoppm failed with status {}", status);
+    }
+
+    // Collect generated image files
+    let mut image_files: Vec<PathBuf> = std::fs::read_dir(tmp_path)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .map(|ext| ext == "png")
+                .unwrap_or(false)
+        })
+        .collect();
+    image_files.sort();
+
+    if image_files.is_empty() {
+        bail!("pdftoppm produced no images");
+    }
+
+    // Step 2: Run tesseract on each image to produce individual PDFs
+    let mut pdf_outputs: Vec<PathBuf> = Vec::new();
+    for (i, img) in image_files.iter().enumerate() {
+        let base = tmp_path.join(format!("ocr_page_{}", i));
+        let status = Command::new("tesseract")
+            .arg(img.as_os_str())
+            .arg(base.as_os_str())
+            .arg("pdf")
+            .status()
+            .with_context(|| format!("Failed to run tesseract on {}", img.display()))?;
+
+        if !status.success() {
+            bail!("tesseract failed on {}", img.display());
+        }
+        pdf_outputs.push(base.with_extension("pdf"));
+    }
+
+    // Step 3: Merge the individual OCR PDFs
+    if pdf_outputs.len() == 1 {
+        std::fs::copy(&pdf_outputs[0], output)?;
+    } else {
+        merge_pdfs(&pdf_outputs, output)?;
+    }
+
+    println!(
+        "OCR complete: {} page(s) -> {}",
+        pdf_outputs.len(),
+        output.display()
+    );
     Ok(())
 }

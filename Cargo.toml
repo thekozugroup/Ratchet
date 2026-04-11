@@ -26,6 +26,16 @@ csv = "1"
 zip = "2"
 quick-xml = { version = "0.37", features = ["serialize"] }
 
+# XLSX editing
+umya-spreadsheet = "2.3"
+
+# DOCX creation
+docx-rs = "0.4"
+
+# External tool discovery
+which = "7"
+tempfile = "3"
+
 # Image handling
 image = "0.25"
 

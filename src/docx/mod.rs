@@ -3,7 +3,7 @@ use clap::Subcommand;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -47,6 +47,59 @@ pub enum DocxAction {
         /// Input .docx file
         input: PathBuf,
     },
+    /// Create a new .docx from structured JSON
+    Create {
+        /// Output .docx file
+        #[arg(short, long)]
+        output: PathBuf,
+        /// JSON data describing paragraphs, headings, and tables
+        #[arg(long)]
+        data: String,
+    },
+    /// Insert a table into an existing .docx
+    AddTable {
+        /// Input .docx file
+        input: PathBuf,
+        /// JSON data with headers and rows
+        #[arg(long)]
+        data: String,
+        /// Output .docx file
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Embed an image into an existing .docx
+    InsertImage {
+        /// Input .docx file
+        input: PathBuf,
+        /// Path to the image file
+        #[arg(long)]
+        image: PathBuf,
+        /// Image width in EMUs / 9525 (pixels). Default 300
+        #[arg(long, default_value = "300")]
+        width: u32,
+        /// Output .docx file
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Add a header to all pages of an existing .docx
+    AddHeader {
+        /// Input .docx file
+        input: PathBuf,
+        /// Header text
+        #[arg(long)]
+        text: String,
+        /// Output .docx file
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Convert .docx to PDF via LibreOffice
+    ToPdf {
+        /// Input .docx file
+        input: PathBuf,
+        /// Output .pdf file
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 pub fn run(action: DocxAction) -> Result<()> {
@@ -60,6 +113,24 @@ pub fn run(action: DocxAction) -> Result<()> {
             original,
         } => cmd_pack(&input, &output, original.as_deref()),
         DocxAction::Validate { input } => cmd_validate(&input),
+        DocxAction::Create { output, data } => cmd_create(&output, &data),
+        DocxAction::AddTable {
+            input,
+            data,
+            output,
+        } => cmd_add_table(&input, &data, &output),
+        DocxAction::InsertImage {
+            input,
+            image,
+            width,
+            output,
+        } => cmd_insert_image(&input, &image, width, &output),
+        DocxAction::AddHeader {
+            input,
+            text,
+            output,
+        } => cmd_add_header(&input, &text, &output),
+        DocxAction::ToPdf { input, output } => cmd_to_pdf(&input, &output),
     }
 }
 
@@ -915,6 +986,451 @@ fn validate_rsid(val: &str, attr_name: &[u8], line: usize, issues: &mut Vec<Stri
             "word/document.xml near line {line}: invalid RSID value \"{val}\" on {name} (expected 8-digit hex)"
         ));
     }
+}
+
+// ── Create ──
+
+#[derive(Deserialize)]
+struct CreateData {
+    paragraphs: Vec<CreateBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum CreateBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+}
+
+fn cmd_create(output: &Path, data: &str) -> Result<()> {
+    let parsed: CreateData =
+        serde_json::from_str(data).context("Failed to parse --data JSON")?;
+
+    let mut doc = docx_rs::Docx::new();
+
+    for block in parsed.paragraphs {
+        match block {
+            CreateBlock::Heading { level, text } => {
+                let lvl = level.clamp(1, 6);
+                let style_id = format!("Heading{lvl}");
+                let p = docx_rs::Paragraph::new()
+                    .add_run(docx_rs::Run::new().add_text(text))
+                    .style(&style_id);
+                doc = doc.add_paragraph(p);
+            }
+            CreateBlock::Paragraph { text } => {
+                let p = docx_rs::Paragraph::new()
+                    .add_run(docx_rs::Run::new().add_text(text));
+                doc = doc.add_paragraph(p);
+            }
+            CreateBlock::Table { headers, rows } => {
+                let header_cells: Vec<docx_rs::TableCell> = headers
+                    .iter()
+                    .map(|h| {
+                        docx_rs::TableCell::new().add_paragraph(
+                            docx_rs::Paragraph::new()
+                                .add_run(docx_rs::Run::new().add_text(h).bold()),
+                        )
+                    })
+                    .collect();
+                let mut table = docx_rs::Table::new(vec![docx_rs::TableRow::new(header_cells)]);
+                for row_data in &rows {
+                    let cells: Vec<docx_rs::TableCell> = row_data
+                        .iter()
+                        .map(|cell| {
+                            docx_rs::TableCell::new().add_paragraph(
+                                docx_rs::Paragraph::new()
+                                    .add_run(docx_rs::Run::new().add_text(cell)),
+                            )
+                        })
+                        .collect();
+                    table = table.add_row(docx_rs::TableRow::new(cells));
+                }
+                doc = doc.add_table(table);
+            }
+        }
+    }
+
+    let file = fs::File::create(output)
+        .with_context(|| format!("Failed to create {}", output.display()))?;
+    doc.build().pack(file).context("Failed to pack DOCX")?;
+    eprintln!("Created {}", output.display());
+    Ok(())
+}
+
+// ── AddTable ──
+
+#[derive(Deserialize)]
+struct TableData {
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+fn cmd_add_table(input: &Path, data: &str, output: &Path) -> Result<()> {
+    let table_data: TableData =
+        serde_json::from_str(data).context("Failed to parse --data JSON")?;
+
+    let input_bytes = fs::read(input).context("Failed to read input file")?;
+    let mut archive = ZipArchive::new(Cursor::new(&input_bytes)).context("Invalid ZIP/DOCX")?;
+
+    // Build the table XML
+    let table_xml = build_table_xml(&table_data.headers, &table_data.rows);
+
+    // Read and modify document.xml
+    let doc_xml = read_zip_entry(&mut archive, "word/document.xml")?;
+    let modified = doc_xml.replace("</w:body>", &format!("{table_xml}</w:body>"));
+
+    // Repack
+    repack_with_modified_entry(&input_bytes, "word/document.xml", modified.as_bytes(), output)?;
+    eprintln!("Created {}", output.display());
+    Ok(())
+}
+
+fn build_table_xml(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut xml = String::from("<w:tbl><w:tblPr><w:tblBorders>");
+    for border in &["top", "left", "bottom", "right", "insideH", "insideV"] {
+        xml.push_str(&format!(
+            r#"<w:{border} w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#
+        ));
+    }
+    xml.push_str("</w:tblBorders></w:tblPr>");
+
+    // Header row
+    xml.push_str("<w:tr>");
+    for h in headers {
+        xml.push_str("<w:tc><w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>");
+        xml.push_str(&escape_xml(h));
+        xml.push_str("</w:t></w:r></w:p></w:tc>");
+    }
+    xml.push_str("</w:tr>");
+
+    // Data rows
+    for row in rows {
+        xml.push_str("<w:tr>");
+        for cell in row {
+            xml.push_str("<w:tc><w:p><w:r><w:t>");
+            xml.push_str(&escape_xml(cell));
+            xml.push_str("</w:t></w:r></w:p></w:tc>");
+        }
+        xml.push_str("</w:tr>");
+    }
+    xml.push_str("</w:tbl>");
+    xml
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+// ── InsertImage ──
+
+fn cmd_insert_image(input: &Path, image_path: &Path, width_px: u32, output: &Path) -> Result<()> {
+    let input_bytes = fs::read(input).context("Failed to read input file")?;
+    let image_bytes = fs::read(image_path).context("Failed to read image file")?;
+
+    let ext = image_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+    let content_type = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
+        _ => "image/png",
+    };
+    let media_filename = format!("image1.{ext}");
+    let media_path = format!("word/media/{media_filename}");
+    let rid = "rIdImage1";
+
+    let mut archive = ZipArchive::new(Cursor::new(&input_bytes)).context("Invalid ZIP/DOCX")?;
+
+    // 1. Modify document.xml.rels to add image relationship
+    let rels_xml = read_zip_entry(&mut archive, "word/_rels/document.xml.rels")?;
+    let new_rel = format!(
+        r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{media_filename}"/>"#
+    );
+    let modified_rels = rels_xml.replace("</Relationships>", &format!("{new_rel}</Relationships>"));
+
+    // 2. Modify [Content_Types].xml to add image content type
+    let ct_xml = read_zip_entry(&mut archive, "[Content_Types].xml")?;
+    let ct_entry = format!(r#"<Default Extension="{ext}" ContentType="{content_type}"/>"#);
+    let modified_ct = if ct_xml.contains(&format!("Extension=\"{ext}\"")) {
+        ct_xml.clone()
+    } else {
+        ct_xml.replace("</Types>", &format!("{ct_entry}</Types>"))
+    };
+
+    // 3. Build drawing XML for the image
+    let emu_width = width_px as u64 * 9525;
+    // Assume a default aspect ratio height (same as width for simplicity; real impl would read image dimensions)
+    let emu_height = emu_width; // square fallback
+    let drawing_xml = format!(
+        r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{emu_width}" cy="{emu_height}"/><wp:docPr id="1" name="Picture 1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="1" name="{media_filename}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{emu_width}" cy="{emu_height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+    );
+
+    // 4. Insert drawing into document.xml before </w:body>
+    let doc_xml = read_zip_entry(&mut archive, "word/document.xml")?;
+    let modified_doc = doc_xml.replace("</w:body>", &format!("{drawing_xml}</w:body>"));
+
+    // 5. Repack with all modifications
+    let out_file = fs::File::create(output)
+        .with_context(|| format!("Failed to create {}", output.display()))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut archive2 = ZipArchive::new(Cursor::new(&input_bytes))?;
+    for i in 0..archive2.len() {
+        let mut entry = archive2.by_index(i)?;
+        let name = entry.name().to_string();
+
+        zip_writer.start_file(&name, options)?;
+        match name.as_str() {
+            "word/document.xml" => {
+                zip_writer.write_all(modified_doc.as_bytes())?;
+            }
+            "word/_rels/document.xml.rels" => {
+                zip_writer.write_all(modified_rels.as_bytes())?;
+            }
+            "[Content_Types].xml" => {
+                zip_writer.write_all(modified_ct.as_bytes())?;
+            }
+            _ => {
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                zip_writer.write_all(&buf)?;
+            }
+        }
+    }
+
+    // Add the image file
+    zip_writer.start_file(&media_path, options)?;
+    zip_writer.write_all(&image_bytes)?;
+
+    zip_writer.finish()?;
+    eprintln!("Created {}", output.display());
+    Ok(())
+}
+
+// ── AddHeader ──
+
+fn cmd_add_header(input: &Path, header_text: &str, output: &Path) -> Result<()> {
+    let input_bytes = fs::read(input).context("Failed to read input file")?;
+    let mut archive = ZipArchive::new(Cursor::new(&input_bytes)).context("Invalid ZIP/DOCX")?;
+
+    let rid = "rIdHeader1";
+
+    // 1. Create header1.xml
+    let header_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr><w:r><w:t>{}</w:t></w:r></w:p></w:hdr>"#,
+        escape_xml(header_text)
+    );
+
+    // 2. Add relationship in document.xml.rels
+    let rels_xml = read_zip_entry(&mut archive, "word/_rels/document.xml.rels")?;
+    let new_rel = format!(
+        r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#
+    );
+    let modified_rels = rels_xml.replace("</Relationships>", &format!("{new_rel}</Relationships>"));
+
+    // 3. Add headerReference to sectPr in document.xml
+    let doc_xml = read_zip_entry(&mut archive, "word/document.xml")?;
+    let header_ref = format!(r#"<w:headerReference w:type="default" r:id="{rid}"/>"#);
+    let modified_doc = if doc_xml.contains("<w:sectPr") {
+        // Insert headerReference as first child of sectPr
+        if doc_xml.contains("<w:sectPr>") {
+            doc_xml.replace("<w:sectPr>", &format!("<w:sectPr>{header_ref}"))
+        } else {
+            // sectPr has attributes - insert after the closing >
+            let mut result = String::new();
+            let mut found = false;
+            let needle = "<w:sectPr";
+            let mut i = 0;
+            while i < doc_xml.len() {
+                if !found && doc_xml[i..].starts_with(needle) {
+                    // Find the closing > of this tag
+                    if let Some(close) = doc_xml[i..].find('>') {
+                        let tag_end = i + close + 1;
+                        // Check if it's self-closing
+                        if doc_xml[i..tag_end].ends_with("/>") {
+                            // Convert self-closing to open tag with header ref
+                            result.push_str(&doc_xml[i..tag_end - 2]);
+                            result.push('>');
+                            result.push_str(&header_ref);
+                            result.push_str("</w:sectPr>");
+                        } else {
+                            result.push_str(&doc_xml[i..tag_end]);
+                            result.push_str(&header_ref);
+                        }
+                        i = tag_end;
+                        found = true;
+                        continue;
+                    }
+                }
+                if i < doc_xml.len() {
+                    result.push(doc_xml.as_bytes()[i] as char);
+                }
+                i += 1;
+            }
+            result
+        }
+    } else {
+        // No sectPr exists, add one before </w:body>
+        doc_xml.replace(
+            "</w:body>",
+            &format!("<w:sectPr>{header_ref}</w:sectPr></w:body>"),
+        )
+    };
+
+    // 4. Update [Content_Types].xml
+    let ct_xml = read_zip_entry(&mut archive, "[Content_Types].xml")?;
+    let ct_override = r#"<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>"#;
+    let modified_ct = if ct_xml.contains("header1.xml") {
+        ct_xml.clone()
+    } else {
+        ct_xml.replace("</Types>", &format!("{ct_override}</Types>"))
+    };
+
+    // 5. Repack
+    let out_file = fs::File::create(output)
+        .with_context(|| format!("Failed to create {}", output.display()))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut archive2 = ZipArchive::new(Cursor::new(&input_bytes))?;
+    for i in 0..archive2.len() {
+        let mut entry = archive2.by_index(i)?;
+        let name = entry.name().to_string();
+
+        zip_writer.start_file(&name, options)?;
+        match name.as_str() {
+            "word/document.xml" => {
+                zip_writer.write_all(modified_doc.as_bytes())?;
+            }
+            "word/_rels/document.xml.rels" => {
+                zip_writer.write_all(modified_rels.as_bytes())?;
+            }
+            "[Content_Types].xml" => {
+                zip_writer.write_all(modified_ct.as_bytes())?;
+            }
+            _ => {
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                zip_writer.write_all(&buf)?;
+            }
+        }
+    }
+
+    // Add header1.xml
+    zip_writer.start_file("word/header1.xml", options)?;
+    zip_writer.write_all(header_xml.as_bytes())?;
+
+    zip_writer.finish()?;
+    eprintln!("Created {}", output.display());
+    Ok(())
+}
+
+// ── ToPdf ──
+
+fn cmd_to_pdf(input: &Path, output: &Path) -> Result<()> {
+    // Verify LibreOffice is available
+    which::which("soffice").context(
+        "LibreOffice (soffice) not found in PATH. Install LibreOffice to use docx-to-pdf conversion.",
+    )?;
+
+    let input_abs = fs::canonicalize(input)
+        .with_context(|| format!("Failed to resolve input path: {}", input.display()))?;
+
+    // Use a temp directory for the conversion output
+    let tmp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
+    let outdir = tmp_dir.path().to_string_lossy().to_string();
+    let input_str = input_abs.to_string_lossy().to_string();
+
+    let status = std::process::Command::new("soffice")
+        .args([
+            "--headless",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            &outdir,
+            &input_str,
+        ])
+        .status()
+        .context("Failed to run soffice")?;
+
+    if !status.success() {
+        bail!("LibreOffice conversion failed with exit code: {}", status);
+    }
+
+    // Find the generated PDF in the temp dir
+    let stem = input_abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let generated_pdf = tmp_dir.path().join(format!("{stem}.pdf"));
+
+    if !generated_pdf.exists() {
+        bail!(
+            "Expected PDF not found at {}",
+            generated_pdf.display()
+        );
+    }
+
+    fs::copy(&generated_pdf, output).with_context(|| {
+        format!(
+            "Failed to copy PDF to {}",
+            output.display()
+        )
+    })?;
+
+    eprintln!("Created {}", output.display());
+    Ok(())
+}
+
+// ── Repack helper ──
+
+/// Repack a DOCX replacing a single entry with new content.
+fn repack_with_modified_entry(
+    original_bytes: &[u8],
+    target_entry: &str,
+    new_content: &[u8],
+    output: &Path,
+) -> Result<()> {
+    let out_file = fs::File::create(output)
+        .with_context(|| format!("Failed to create {}", output.display()))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut archive = ZipArchive::new(Cursor::new(original_bytes))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().to_string();
+        zip_writer.start_file(&name, options)?;
+        if name == target_entry {
+            zip_writer.write_all(new_content)?;
+        } else {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            zip_writer.write_all(&buf)?;
+        }
+    }
+    zip_writer.finish()?;
+    Ok(())
 }
 
 // ── Helpers ──

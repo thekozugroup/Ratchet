@@ -13,10 +13,34 @@ All PowerPoint operations use the `ratchet` CLI tool. No Python or Node.js depen
 
 | Task | Command |
 |------|---------|
+| Create deck | `ratchet pptx create -o out.pptx --slides '[...]'` |
+| Add slide | `ratchet pptx add-slide input.pptx --title "T" --body "B" -o out.pptx` |
 | Read/extract text | `ratchet pptx read presentation.pptx` |
 | File info | `ratchet pptx info presentation.pptx` |
 | Unpack for editing | `ratchet pptx unpack presentation.pptx -o unpacked/` |
 | Repack after editing | `ratchet pptx pack unpacked/ -o output.pptx` |
+| To PDF | `ratchet pptx to-pdf input.pptx -o out.pdf` |
+| To images | `ratchet pptx to-images input.pptx -o dir/` |
+
+## Creating Presentations
+
+```bash
+# Create from JSON slide data
+ratchet pptx create -o deck.pptx --slides '[{"title":"Introduction","body":"Welcome"},{"title":"Details","body":"More info here"}]'
+
+# Add a slide to existing presentation
+ratchet pptx add-slide input.pptx --title "New Slide" --body "Content" -o output.pptx
+```
+
+## Converting
+
+```bash
+# To PDF (requires LibreOffice)
+ratchet pptx to-pdf input.pptx -o output.pdf
+
+# To images (requires LibreOffice + pdftoppm)
+ratchet pptx to-images input.pptx -o slides_dir/ --format png --dpi 150
+```
 
 ## Reading Content
 

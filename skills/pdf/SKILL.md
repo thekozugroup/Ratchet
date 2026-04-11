@@ -76,6 +76,40 @@ ratchet pdf decrypt encrypted.pdf --password mypass -o decrypted.pdf
 ratchet pdf create -o hello.pdf --title "Report Title" --content "Body text goes here"
 ```
 
+### Extract Images
+```bash
+ratchet pdf extract-images input.pdf -o images_dir/
+```
+Extracts all embedded images (JPEG, PNG, etc.) from the PDF. Pure Rust.
+
+### Extract Tables
+```bash
+# CSV output
+ratchet pdf extract-tables input.pdf --format csv
+
+# JSON output
+ratchet pdf extract-tables input.pdf --format json --pages 1-3
+```
+Heuristic text-position-based table extraction. Works best on simple grid tables. Pure Rust.
+
+### Convert to Images
+```bash
+ratchet pdf to-images input.pdf -o output_dir/ --format png --dpi 150
+```
+Requires `pdftoppm` (install: `brew install poppler`).
+
+### Fill Form Fields
+```bash
+ratchet pdf fill-form input.pdf --data '{"name":"John","email":"j@example.com"}' -o filled.pdf
+```
+Fills AcroForm fields by matching field names to JSON keys. Pure Rust.
+
+### OCR (Scanned PDFs)
+```bash
+ratchet pdf ocr input.pdf -o searchable.pdf
+```
+Converts scanned pages to searchable PDF. Requires `pdftoppm` and `tesseract` (`brew install poppler tesseract`).
+
 ## Quick Reference
 
 | Task | Command |
@@ -83,12 +117,17 @@ ratchet pdf create -o hello.pdf --title "Report Title" --content "Body text goes
 | Merge PDFs | `ratchet pdf merge --inputs a.pdf b.pdf -o out.pdf` |
 | Split PDF | `ratchet pdf split input.pdf -o dir/` |
 | Extract text | `ratchet pdf extract-text input.pdf` |
+| Extract tables | `ratchet pdf extract-tables input.pdf --format csv` |
+| Extract images | `ratchet pdf extract-images input.pdf -o dir/` |
 | Extract metadata | `ratchet pdf metadata input.pdf` |
 | Rotate pages | `ratchet pdf rotate input.pdf --angle 90 -o out.pdf` |
 | Watermark | `ratchet pdf watermark input.pdf --text "DRAFT" -o out.pdf` |
 | Encrypt | `ratchet pdf encrypt input.pdf --user-password pw -o out.pdf` |
 | Decrypt | `ratchet pdf decrypt input.pdf --password pw -o out.pdf` |
 | Create PDF | `ratchet pdf create -o out.pdf --title "T" --content "C"` |
+| Fill form | `ratchet pdf fill-form input.pdf --data '{...}' -o out.pdf` |
+| To images | `ratchet pdf to-images input.pdf -o dir/` |
+| OCR | `ratchet pdf ocr input.pdf -o searchable.pdf` |
 
 ## Installation
 

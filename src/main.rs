@@ -2,6 +2,7 @@ mod pdf;
 mod xlsx;
 mod pptx;
 mod docx;
+mod util;
 
 use clap::{Parser, Subcommand};
 
