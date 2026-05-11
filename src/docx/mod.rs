@@ -1470,3 +1470,26 @@ fn get_attr_unqualified(e: &BytesStart, local: &[u8]) -> Option<String> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_heading_level() {
+        assert_eq!(parse_heading_level("heading 1"), Some(1));
+        assert_eq!(parse_heading_level("Heading 2"), Some(2));
+        assert_eq!(parse_heading_level("HEADING 6"), Some(6));
+        assert_eq!(parse_heading_level("heading1"), Some(1));
+
+        // Out of bounds
+        assert_eq!(parse_heading_level("heading 0"), None);
+        assert_eq!(parse_heading_level("heading 7"), None);
+
+        // Invalid
+        assert_eq!(parse_heading_level("not a heading"), None);
+        assert_eq!(parse_heading_level("heading abc"), None);
+        assert_eq!(parse_heading_level("heading"), None);
+        assert_eq!(parse_heading_level("heading-1"), None);
+    }
+}
