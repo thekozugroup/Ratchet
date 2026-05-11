@@ -924,3 +924,27 @@ fn from_csv(input: &PathBuf, output: &PathBuf, sheet: Option<&str>) -> Result<()
     println!("Created {}", output.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_range() {
+        // Happy paths
+        assert_eq!(parse_range("A1:B2").unwrap(), (0, 0, 1, 1));
+        assert_eq!(parse_range("C3:Z10").unwrap(), (2, 2, 9, 25));
+        assert_eq!(parse_range("AA100:AB101").unwrap(), (99, 26, 100, 27));
+
+        // Error cases
+        assert!(parse_range("A1").is_err());
+        assert_eq!(
+            parse_range("A1").unwrap_err().to_string(),
+            "Invalid range format. Expected A1:B2, got: A1"
+        );
+
+        assert!(parse_range("A1:B2:C3").is_err());
+        assert!(parse_range("1:2").is_err());
+        assert!(parse_range("A:B").is_err());
+    }
+}
