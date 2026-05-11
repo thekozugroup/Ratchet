@@ -1655,3 +1655,30 @@ fn ocr_pdf(input: &PathBuf, output: &PathBuf) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_page_range_errors() {
+        // Test various error cases for parse_page_range
+        assert!(parse_page_range("abc", 10).is_err(), "Non-numeric input should fail");
+        assert!(parse_page_range("1-abc", 10).is_err(), "Non-numeric range end should fail");
+        assert!(parse_page_range("abc-2", 10).is_err(), "Non-numeric range start should fail");
+        assert!(parse_page_range("0", 10).is_err(), "Page 0 should fail");
+        assert!(parse_page_range("11", 10).is_err(), "Page out of bounds should fail");
+        assert!(parse_page_range("5-15", 10).is_err(), "Range end out of bounds should fail");
+        assert!(parse_page_range("3-1", 10).is_err(), "Reversed range should fail");
+        assert!(parse_page_range("1-2-3", 10).is_err(), "Multiple dashes should fail");
+        assert!(parse_page_range("-5", 10).is_err(), "Negative number should fail");
+    }
+
+    #[test]
+    fn test_parse_page_range_success() {
+        assert_eq!(parse_page_range("1", 10).unwrap(), vec![1]);
+        assert_eq!(parse_page_range("1,3,5", 10).unwrap(), vec![1, 3, 5]);
+        assert_eq!(parse_page_range("1-3", 10).unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_page_range("1-3,5,7-8", 10).unwrap(), vec![1, 2, 3, 5, 7, 8]);
+    }
+}
