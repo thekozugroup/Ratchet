@@ -411,101 +411,110 @@ fn read_xlsx(input: &PathBuf, format: &str, sheet: Option<&str>, range: Option<&
     let rows = extract_rows(&ws_range, range)?;
 
     match format {
-        "json" => {
-            if rows.is_empty() {
-                println!("[]");
-                return Ok(());
-            }
-            let headers = &rows[0];
-            let data_rows = &rows[1..];
-
-            let json_rows: Vec<serde_json::Value> = data_rows
-                .iter()
-                .map(|row| {
-                    let mut map = serde_json::Map::new();
-                    for (i, cell) in row.iter().enumerate() {
-                        let key = if i < headers.len() {
-                            headers[i].clone()
-                        } else {
-                            format!("Column{}", i + 1)
-                        };
-                        map.insert(key, serde_json::Value::String(cell.clone()));
-                    }
-                    serde_json::Value::Object(map)
-                })
-                .collect();
-
-            let output = serde_json::json!({
-                "sheet": sheet_name,
-                "headers": headers,
-                "rows": json_rows,
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        }
-        "csv" => {
-            for row in &rows {
-                let line: Vec<String> = row
-                    .iter()
-                    .map(|cell| {
-                        if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
-                            format!("\"{}\"", cell.replace('"', "\"\""))
-                        } else {
-                            cell.clone()
-                        }
-                    })
-                    .collect();
-                println!("{}", line.join(","));
-            }
-        }
-        "table" => {
-            if rows.is_empty() {
-                println!("(empty)");
-                return Ok(());
-            }
-
-            // Calculate column widths
-            let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-            let mut widths = vec![0usize; num_cols];
-            for row in &rows {
-                for (i, cell) in row.iter().enumerate() {
-                    if i < num_cols {
-                        widths[i] = widths[i].max(cell.len());
-                    }
-                }
-            }
-            // Minimum width of 3
-            for w in widths.iter_mut() {
-                *w = (*w).max(3);
-            }
-
-            let separator: String = widths
-                .iter()
-                .map(|w| "-".repeat(*w + 2))
-                .collect::<Vec<_>>()
-                .join("+");
-            let separator = format!("+{}+", separator);
-
-            println!("{}", separator);
-
-            for (row_idx, row) in rows.iter().enumerate() {
-                let cells: Vec<String> = (0..num_cols)
-                    .map(|i| {
-                        let cell = row.get(i).map(|s| s.as_str()).unwrap_or("");
-                        format!(" {:<width$} ", cell, width = widths[i])
-                    })
-                    .collect();
-                println!("|{}|", cells.join("|"));
-
-                // Separator after header row
-                if row_idx == 0 {
-                    println!("{}", separator);
-                }
-            }
-            println!("{}", separator);
-        }
+        "json" => format_as_json(&sheet_name, &rows)?,
+        "csv" => format_as_csv(&rows)?,
+        "table" => format_as_table(&rows)?,
         other => bail!("Unknown format: '{}'. Supported: json, csv, table", other),
     }
 
+    Ok(())
+}
+
+fn format_as_json(sheet_name: &str, rows: &[Vec<String>]) -> Result<()> {
+    if rows.is_empty() {
+        println!("[]");
+        return Ok(());
+    }
+    let headers = &rows[0];
+    let data_rows = &rows[1..];
+
+    let json_rows: Vec<serde_json::Value> = data_rows
+        .iter()
+        .map(|row| {
+            let mut map = serde_json::Map::new();
+            for (i, cell) in row.iter().enumerate() {
+                let key = if i < headers.len() {
+                    headers[i].clone()
+                } else {
+                    format!("Column{}", i + 1)
+                };
+                map.insert(key, serde_json::Value::String(cell.clone()));
+            }
+            serde_json::Value::Object(map)
+        })
+        .collect();
+
+    let output = serde_json::json!({
+        "sheet": sheet_name,
+        "headers": headers,
+        "rows": json_rows,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn format_as_csv(rows: &[Vec<String>]) -> Result<()> {
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
+                    format!("\"{}\"", cell.replace('"', "\"\""))
+                } else {
+                    cell.clone()
+                }
+            })
+            .collect();
+        println!("{}", line.join(","));
+    }
+    Ok(())
+}
+
+fn format_as_table(rows: &[Vec<String>]) -> Result<()> {
+    if rows.is_empty() {
+        println!("(empty)");
+        return Ok(());
+    }
+
+    // Calculate column widths
+    let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut widths = vec![0usize; num_cols];
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < num_cols {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+    }
+    // Minimum width of 3
+    for w in widths.iter_mut() {
+        *w = (*w).max(3);
+    }
+
+    let separator: String = widths
+        .iter()
+        .map(|w| "-".repeat(*w + 2))
+        .collect::<Vec<_>>()
+        .join("+");
+    let separator = format!("+{}+", separator);
+
+    println!("{}", separator);
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let cells: Vec<String> = (0..num_cols)
+            .map(|i| {
+                let cell = row.get(i).map(|s| s.as_str()).unwrap_or("");
+                format!(" {:<width$} ", cell, width = widths[i])
+            })
+            .collect();
+        println!("|{}|", cells.join("|"));
+
+        // Separator after header row
+        if row_idx == 0 {
+            println!("{}", separator);
+        }
+    }
+    println!("{}", separator);
     Ok(())
 }
 
