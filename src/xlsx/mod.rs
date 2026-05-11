@@ -201,7 +201,14 @@ pub fn run(action: XlsxAction) -> Result<()> {
             formula,
             sheet,
             output,
-        } => edit_cell(&input, &cell, value.as_deref(), formula.as_deref(), sheet.as_deref(), &output),
+        } => edit_cell(
+            &input,
+            &cell,
+            value.as_deref(),
+            formula.as_deref(),
+            sheet.as_deref(),
+            &output,
+        ),
         XlsxAction::Format {
             input,
             cell,
@@ -275,9 +282,7 @@ fn create_xlsx(output: &PathBuf, data: &str) -> Result<()> {
         }
     }
 
-    workbook
-        .save(output)
-        .context("Failed to save workbook")?;
+    workbook.save(output).context("Failed to save workbook")?;
 
     println!("Created {}", output.display());
     Ok(())
@@ -368,10 +373,7 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-fn extract_rows(
-    range: &Range<Data>,
-    cell_range: Option<&str>,
-) -> Result<Vec<Vec<String>>> {
+fn extract_rows(range: &Range<Data>, cell_range: Option<&str>) -> Result<Vec<Vec<String>>> {
     let mut rows = Vec::new();
 
     if let Some(range_str) = cell_range {
@@ -403,7 +405,12 @@ fn extract_rows(
     Ok(rows)
 }
 
-fn read_xlsx(input: &PathBuf, format: &str, sheet: Option<&str>, range: Option<&str>) -> Result<()> {
+fn read_xlsx(
+    input: &PathBuf,
+    format: &str,
+    sheet: Option<&str>,
+    range: Option<&str>,
+) -> Result<()> {
     let mut workbook: Xlsx<_> =
         open_workbook(input).context(format!("Failed to open {}", input.display()))?;
 
@@ -419,19 +426,42 @@ fn read_xlsx(input: &PathBuf, format: &str, sheet: Option<&str>, range: Option<&
             let headers = &rows[0];
             let data_rows = &rows[1..];
 
-            let json_rows: Vec<serde_json::Value> = data_rows
-                .iter()
-                .map(|row| {
-                    let mut map = serde_json::Map::new();
-                    for (i, cell) in row.iter().enumerate() {
-                        let key = if i < headers.len() {
-                            headers[i].clone()
-                        } else {
-                            format!("Column{}", i + 1)
-                        };
-                        map.insert(key, serde_json::Value::String(cell.clone()));
+            use serde::ser::SerializeMap;
+            use serde::Serialize;
+
+            let max_cols = data_rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            let mut keys: Vec<String> = Vec::with_capacity(max_cols);
+            for i in 0..max_cols {
+                if i < headers.len() {
+                    keys.push(headers[i].clone());
+                } else {
+                    keys.push(format!("Column{}", i + 1));
+                }
+            }
+
+            struct JsonRowFast<'a> {
+                keys: &'a [String],
+                cells: &'a [String],
+            }
+
+            impl<'a> Serialize for JsonRowFast<'a> {
+                fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+                where
+                    S: serde::Serializer,
+                {
+                    let mut map = serializer.serialize_map(Some(self.cells.len()))?;
+                    for (i, cell) in self.cells.iter().enumerate() {
+                        map.serialize_entry(&self.keys[i], cell)?;
                     }
-                    serde_json::Value::Object(map)
+                    map.end()
+                }
+            }
+
+            let json_rows: Vec<JsonRowFast> = data_rows
+                .iter()
+                .map(|row| JsonRowFast {
+                    keys: &keys,
+                    cells: row,
                 })
                 .collect();
 
@@ -539,11 +569,13 @@ fn to_csv(input: &PathBuf, output: &PathBuf, sheet: Option<&str>) -> Result<()> 
     let (_sheet_name, ws_range) = get_sheet_range(&mut workbook, sheet)?;
     let rows = extract_rows(&ws_range, None)?;
 
-    let mut writer = csv::Writer::from_path(output)
-        .context(format!("Failed to create {}", output.display()))?;
+    let mut writer =
+        csv::Writer::from_path(output).context(format!("Failed to create {}", output.display()))?;
 
     for row in &rows {
-        writer.write_record(row).context("Failed to write CSV row")?;
+        writer
+            .write_record(row)
+            .context("Failed to write CSV row")?;
     }
 
     writer.flush().context("Failed to flush CSV writer")?;
@@ -569,7 +601,11 @@ fn get_umya_sheet_index(
     match sheet {
         Some(name) => {
             for i in 0..book.get_sheet_count() {
-                if book.get_sheet(&i).map(|s| s.get_name() == name).unwrap_or(false) {
+                if book
+                    .get_sheet(&i)
+                    .map(|s| s.get_name() == name)
+                    .unwrap_or(false)
+                {
                     return Ok(i);
                 }
             }
@@ -684,11 +720,9 @@ fn recalc(input: &PathBuf, output: &PathBuf) -> Result<()> {
     let outdir = tmp_dir.path().to_str().unwrap();
 
     // Copy input to temp dir so we don't modify the original
-    let tmp_input = tmp_dir.path().join(
-        input
-            .file_name()
-            .context("Input file has no filename")?,
-    );
+    let tmp_input = tmp_dir
+        .path()
+        .join(input.file_name().context("Input file has no filename")?);
     std::fs::copy(input, &tmp_input)
         .context(format!("Failed to copy {} to temp dir", input.display()))?;
 
@@ -796,7 +830,12 @@ fn freeze_panes(
     umya_spreadsheet::writer::xlsx::write(&book, output)
         .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", output.display(), e))?;
 
-    println!("Froze {} row(s) and {} col(s) in {}", row, col, output.display());
+    println!(
+        "Froze {} row(s) and {} col(s) in {}",
+        row,
+        col,
+        output.display()
+    );
     Ok(())
 }
 
@@ -917,9 +956,7 @@ fn from_csv(input: &PathBuf, output: &PathBuf, sheet: Option<&str>) -> Result<()
         }
     }
 
-    workbook
-        .save(output)
-        .context("Failed to save workbook")?;
+    workbook.save(output).context("Failed to save workbook")?;
 
     println!("Created {}", output.display());
     Ok(())
