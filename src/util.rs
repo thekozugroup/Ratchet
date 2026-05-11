@@ -89,3 +89,56 @@ pub fn ensure_output_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_page_range_single() {
+        assert_eq!(parse_page_range("1", 5).unwrap(), vec![1]);
+        assert_eq!(parse_page_range(" 2 ", 5).unwrap(), vec![2]);
+        assert_eq!(parse_page_range("5", 5).unwrap(), vec![5]);
+    }
+
+    #[test]
+    fn test_parse_page_range_multiple() {
+        assert_eq!(parse_page_range("1,3,5", 5).unwrap(), vec![1, 3, 5]);
+        assert_eq!(parse_page_range("1, 3 , 5", 5).unwrap(), vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn test_parse_page_range_range() {
+        assert_eq!(parse_page_range("1-3", 5).unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_page_range(" 2 - 4 ", 5).unwrap(), vec![2, 3, 4]);
+        assert_eq!(parse_page_range("1-5", 5).unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_parse_page_range_mixed() {
+        assert_eq!(parse_page_range("1, 3-5, 7", 10).unwrap(), vec![1, 3, 4, 5, 7]);
+    }
+
+    #[test]
+    fn test_parse_page_range_errors() {
+        // Out of bounds single
+        assert!(parse_page_range("6", 5).is_err());
+        assert!(parse_page_range("0", 5).is_err());
+
+        // Out of bounds range
+        assert!(parse_page_range("1-6", 5).is_err());
+        assert!(parse_page_range("0-3", 5).is_err());
+
+        // Inverted range
+        assert!(parse_page_range("5-1", 5).is_err());
+
+        // Invalid format
+        assert!(parse_page_range("a", 5).is_err());
+        assert!(parse_page_range("1-a", 5).is_err());
+        assert!(parse_page_range("a-5", 5).is_err());
+        assert!(parse_page_range("1-2-3", 5).is_err());
+        assert!(parse_page_range("-", 5).is_err());
+        assert!(parse_page_range("1-", 5).is_err());
+        assert!(parse_page_range("-5", 5).is_err());
+    }
+}
