@@ -348,23 +348,23 @@ fn parse_range(range_str: &str) -> Result<(u32, u32, u32, u32)> {
     Ok((start_row, start_col, end_row, end_col))
 }
 
-fn cell_to_string(cell: &Data) -> String {
+fn cell_to_string<'a>(cell: &'a Data) -> std::borrow::Cow<'a, str> {
     match cell {
-        Data::Empty => String::new(),
-        Data::String(s) => s.clone(),
+        Data::Empty => std::borrow::Cow::Borrowed(""),
+        Data::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
         Data::Float(f) => {
             if *f == (*f as i64) as f64 {
-                format!("{}", *f as i64)
+                std::borrow::Cow::Owned(format!("{}", *f as i64))
             } else {
-                format!("{}", f)
+                std::borrow::Cow::Owned(format!("{}", f))
             }
         }
-        Data::Int(i) => format!("{}", i),
-        Data::Bool(b) => format!("{}", b),
-        Data::Error(e) => format!("{:?}", e),
-        Data::DateTime(dt) => format!("{}", dt),
-        Data::DateTimeIso(s) => s.clone(),
-        Data::DurationIso(s) => s.clone(),
+        Data::Int(i) => std::borrow::Cow::Owned(format!("{}", i)),
+        Data::Bool(b) => std::borrow::Cow::Owned(format!("{}", b)),
+        Data::Error(e) => std::borrow::Cow::Owned(format!("{:?}", e)),
+        Data::DateTime(dt) => std::borrow::Cow::Owned(format!("{}", dt)),
+        Data::DateTimeIso(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        Data::DurationIso(s) => std::borrow::Cow::Borrowed(s.as_str()),
     }
 }
 
@@ -383,7 +383,7 @@ fn extract_rows(
             for c in start_col..=end_col {
                 if (r as usize) < range_height && (c as usize) < range_width {
                     let cell = range.get_value((r, c)).unwrap_or(&Data::Empty);
-                    row.push(cell_to_string(cell));
+                    row.push(cell_to_string(cell).into_owned());
                 } else {
                     row.push(String::new());
                 }
@@ -394,7 +394,7 @@ fn extract_rows(
         for row_data in range.rows() {
             let mut row = Vec::new();
             for cell in row_data {
-                row.push(cell_to_string(cell));
+                row.push(cell_to_string(cell).into_owned());
             }
             rows.push(row);
         }
