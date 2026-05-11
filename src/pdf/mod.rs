@@ -553,9 +553,6 @@ fn add_watermark(input: &PathBuf, text: &str, output: &PathBuf) -> Result<()> {
     });
 
     for (_page_num, page_id) in &pages {
-        // Add font to page resources
-        let font_name = b"F_WM".to_vec();
-
         // Get or create resources dictionary for the page
         if let Ok(page_obj) = doc.get_object_mut(*page_id) {
             if let Ok(page_dict) = page_obj.as_dict_mut() {
@@ -582,7 +579,7 @@ fn add_watermark(input: &PathBuf, text: &str, output: &PathBuf) -> Result<()> {
                 // Begin text
                 Operation::new("BT", vec![]),
                 // Set font
-                Operation::new("Tf", vec![Object::Name(font_name.clone()), 60.into()]),
+                Operation::new("Tf", vec![Object::Name(b"F_WM".to_vec()), 60.into()]),
                 // Set text matrix: rotate 45 degrees and position at center
                 // cos(45)=0.707, sin(45)=0.707
                 Operation::new(
@@ -636,16 +633,16 @@ fn add_watermark(input: &PathBuf, text: &str, output: &PathBuf) -> Result<()> {
                     let font_dict = if let Ok(existing) = res.get(b"Font") {
                         if let Ok(d) = existing.as_dict() {
                             let mut d = d.clone();
-                            d.set(font_name.clone(), Object::Reference(font_id));
+                            d.set("F_WM", Object::Reference(font_id));
                             d
                         } else {
                             let mut d = Dictionary::new();
-                            d.set(font_name.clone(), Object::Reference(font_id));
+                            d.set("F_WM", Object::Reference(font_id));
                             d
                         }
                     } else {
                         let mut d = Dictionary::new();
-                        d.set(font_name.clone(), Object::Reference(font_id));
+                        d.set("F_WM", Object::Reference(font_id));
                         d
                     };
                     res.set("Font", Object::Dictionary(font_dict));
