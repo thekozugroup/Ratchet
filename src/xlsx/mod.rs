@@ -416,20 +416,19 @@ fn read_xlsx(input: &PathBuf, format: &str, sheet: Option<&str>, range: Option<&
                 println!("[]");
                 return Ok(());
             }
-            let headers = &rows[0];
-            let data_rows = &rows[1..];
+            let mut rows_iter = rows.into_iter();
+            let headers = rows_iter.next().unwrap();
 
-            let json_rows: Vec<serde_json::Value> = data_rows
-                .iter()
+            let json_rows: Vec<serde_json::Value> = rows_iter
                 .map(|row| {
                     let mut map = serde_json::Map::new();
-                    for (i, cell) in row.iter().enumerate() {
+                    for (i, cell) in row.into_iter().enumerate() {
                         let key = if i < headers.len() {
                             headers[i].clone()
                         } else {
                             format!("Column{}", i + 1)
                         };
-                        map.insert(key, serde_json::Value::String(cell.clone()));
+                        map.insert(key, serde_json::Value::String(cell));
                     }
                     serde_json::Value::Object(map)
                 })
@@ -443,14 +442,14 @@ fn read_xlsx(input: &PathBuf, format: &str, sheet: Option<&str>, range: Option<&
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         "csv" => {
-            for row in &rows {
+            for row in rows {
                 let line: Vec<String> = row
-                    .iter()
+                    .into_iter()
                     .map(|cell| {
                         if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
                             format!("\"{}\"", cell.replace('"', "\"\""))
                         } else {
-                            cell.clone()
+                            cell
                         }
                     })
                     .collect();
