@@ -333,7 +333,11 @@ fn parse_cell_ref(cell: &str) -> Result<(u32, u32)> {
     }
     col -= 1; // 0-based
 
-    let row: u32 = row_str.parse::<u32>().context("Invalid row number")? - 1; // 0-based
+    let row_num: u32 = row_str.parse::<u32>().context("Invalid row number")?;
+    if row_num == 0 {
+        bail!("Row number cannot be 0");
+    }
+    let row = row_num - 1; // 0-based
 
     Ok((row, col))
 }
@@ -923,4 +927,26 @@ fn from_csv(input: &PathBuf, output: &PathBuf, sheet: Option<&str>) -> Result<()
 
     println!("Created {}", output.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cell_ref() {
+        assert_eq!(parse_cell_ref("A1").unwrap(), (0, 0));
+        assert_eq!(parse_cell_ref("B2").unwrap(), (1, 1));
+        assert_eq!(parse_cell_ref("Z10").unwrap(), (9, 25));
+        assert_eq!(parse_cell_ref("AA1").unwrap(), (0, 26));
+
+        assert!(parse_cell_ref("").is_err());
+        assert!(parse_cell_ref("   ").is_err());
+        assert!(parse_cell_ref("A").is_err());
+        assert!(parse_cell_ref("1").is_err());
+
+        // This is a test that verifies the fix for panic on "A0"
+        let result = parse_cell_ref("A0");
+        assert!(result.is_err());
+    }
 }
