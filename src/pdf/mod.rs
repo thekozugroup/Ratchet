@@ -1655,3 +1655,46 @@ fn ocr_pdf(input: &PathBuf, output: &PathBuf) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_page_range_single_pages() {
+        assert_eq!(parse_page_range("1", 10).unwrap(), vec![1]);
+        assert_eq!(parse_page_range("2", 10).unwrap(), vec![2]);
+        assert_eq!(parse_page_range("1,3,5", 10).unwrap(), vec![1, 3, 5]);
+        assert_eq!(parse_page_range(" 1 , 3 , 5 ", 10).unwrap(), vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn test_parse_page_range_ranges() {
+        assert_eq!(parse_page_range("1-3", 10).unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_page_range("1-3,5-7", 10).unwrap(), vec![1, 2, 3, 5, 6, 7]);
+        assert_eq!(parse_page_range(" 1-3 , 5-7 ", 10).unwrap(), vec![1, 2, 3, 5, 6, 7]);
+    }
+
+    #[test]
+    fn test_parse_page_range_mixed() {
+        assert_eq!(parse_page_range("1,3-5,7", 10).unwrap(), vec![1, 3, 4, 5, 7]);
+    }
+
+    #[test]
+    fn test_parse_page_range_out_of_bounds() {
+        assert!(parse_page_range("11", 10).is_err());
+        assert!(parse_page_range("1-11", 10).is_err());
+        assert!(parse_page_range("10-11", 10).is_err());
+    }
+
+    #[test]
+    fn test_parse_page_range_invalid_format() {
+        assert!(parse_page_range("a", 10).is_err());
+        assert!(parse_page_range("1-", 10).is_err());
+        assert!(parse_page_range("-1", 10).is_err());
+        assert!(parse_page_range("1-2-3", 10).is_err());
+        assert!(parse_page_range("2-1", 10).is_err());
+        assert!(parse_page_range("0", 10).is_err());
+        assert!(parse_page_range("0-5", 10).is_err());
+    }
+}
